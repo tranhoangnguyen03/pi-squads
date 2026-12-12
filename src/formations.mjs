@@ -47,13 +47,6 @@ export function listFormations(cwd = process.cwd()) {
 
 export function resolveFormation(cwd, name) {
   validateSlug(name, 'formation name');
-  for (const { source, dir } of getFormationSearchDirs(cwd)) {
-    const candidate = path.join(dir, `${name}.json`);
-    if (fs.existsSync(candidate)) {
-      const loaded = loadFormationFile(candidate, source);
-      if (loaded.name === name) return loaded;
-    }
-  }
   const all = listFormations(cwd);
   const matched = all.find((f) => f.name === name);
   if (matched) return matched;

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveExpert } from './experts.mjs';
@@ -19,15 +20,85 @@ import {
 } from './render.mjs';
 
 const SQUAD_SCHEMA = 1;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LOCK_STALE_MS = 15_000;
+const LOCK_WAIT_MS = 5_000;
 
 function squadJsonPath(squadDir) {
   return path.join(squadDir, 'squad.json');
 }
 
+function sleepSync(ms) {
+  const arr = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(arr, 0, 0, ms);
+}
+
+function withSquadLock(squadDir, fn) {
+  const parentDir = path.dirname(squadDir);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const lockPath = `${squadDir}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let fd = null;
+
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, 'wx');
+      fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for squad lock (${lockPath}). Retry the command.`);
+      }
+      sleepSync(15);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function writeJsonAtomic(filePath, value) {
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const suffix = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  const tmpPath = `${filePath}.tmp.${suffix}`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
   fs.renameSync(tmpPath, filePath);
+}
+
+export function computeSquadStatus(seats) {
+  if (seats.some((s) => s.state === 'active')) return 'active';
+  if (seats.some((s) => s.state === 'parked')) return 'parked';
+  if (seats.some((s) => s.state === 'pending')) return 'preparing';
+  return 'retired';
+}
+
+function validateUuid(value, label = 'peer-id') {
+  if (typeof value !== 'string' || !UUID_PATTERN.test(value.trim())) {
+    throw new Error(
+      `Invalid ${label} "${value}". Expected an exact pi-comms peer UUID (e.g. 11111111-1111-4111-8111-111111111111), not a display name.`
+    );
+  }
+  return value.trim().toLowerCase();
 }
 
 function updateCharterFile(squad) {
@@ -85,11 +156,6 @@ function normalizeRuntime(runtime, label) {
 
 function resolveSeatOverrides(seats, overrideMap, flagLabel) {
   const byRole = new Map();
-  const expertCounts = new Map();
-  for (const s of seats) {
-    expertCounts.set(s.expert, (expertCounts.get(s.expert) || 0) + 1);
-  }
-
   for (const [key, value] of Object.entries(overrideMap)) {
     if (key === '*') continue;
     const exactRole = seats.find((s) => s.role === key);
@@ -124,218 +190,266 @@ export function prepareSquad({
   goal = '',
   runtimeOverrides = {},
   modelOverrides = {},
+  dryRun = false,
 }) {
   validateSlug(squadName, 'squad name');
   const workspace = canonicalizeWorkspace(cwd);
   const squadDir = getSquadDir(workspace, squadName);
-  const manifestPath = squadJsonPath(squadDir);
 
-  if (fs.existsSync(manifestPath)) {
-    throw new Error(
-      `Squad "${squadName}" already exists for workspace "${workspace}" (${squadDir}). Use "regroup", "add", or choose a new squad name.`
-    );
-  }
-
-  let requestedSeats = [];
-  if (formationName) {
-    const formation = resolveFormation(workspace, formationName);
-    requestedSeats = formation.seats.map((s) => ({
-      role: validateSlug(s.role, 'role alias'),
-      expert: validateSlug(s.expert, 'expert id'),
-      runtime: s.runtime,
-      model: s.model,
-    }));
-  }
-
-  for (const rawSpec of expertSpecs) {
-    requestedSeats.push(parseSeatInput(rawSpec));
-  }
-
-  if (requestedSeats.length === 0) {
-    throw new Error('Specify at least one expert or a --formation when preparing a squad.');
-  }
-
-  const usedRoles = new Set();
-  for (const req of requestedSeats) {
-    if (req.role) {
-      if (usedRoles.has(req.role)) {
-        throw new Error(`Duplicate role "${req.role}" in squad "${squadName}".`);
+  const buildPlan = () => {
+    const manifestPath = squadJsonPath(squadDir);
+    if (fs.existsSync(manifestPath)) {
+      const existing = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const allPending =
+        Array.isArray(existing.seats) &&
+        existing.seats.every((s) => s.state === 'pending' && !s.peerId);
+      if (!allPending) {
+        throw new Error(
+          `Squad "${squadName}" already exists for workspace "${workspace}" (${squadDir}) with bound seats. Use "regroup", "add", or choose a new squad name.`
+        );
       }
-      usedRoles.add(req.role);
     }
-  }
 
-  const draftSeats = requestedSeats.map((req) => {
-    const expert = resolveExpert(workspace, req.expert);
-    const role = req.role ?? deriveDefaultRole(expert.id, usedRoles);
-    return { req, expert, role };
-  });
+    let requestedSeats = [];
+    if (formationName) {
+      const formation = resolveFormation(workspace, formationName);
+      requestedSeats = formation.seats.map((s) => ({
+        role: validateSlug(s.role, 'role alias'),
+        expert: validateSlug(s.expert, 'expert id'),
+        runtime: s.runtime,
+        model: s.model,
+      }));
+    }
 
-  const runtimeByRole = resolveSeatOverrides(
-    draftSeats.map((d) => ({ role: d.role, expert: d.expert.id })),
-    runtimeOverrides,
-    '--runtime'
-  );
-  const modelByRole = resolveSeatOverrides(
-    draftSeats.map((d) => ({ role: d.role, expert: d.expert.id })),
-    modelOverrides,
-    '--model'
-  );
+    for (const rawSpec of expertSpecs) {
+      requestedSeats.push(parseSeatInput(rawSpec));
+    }
 
-  const resolvedSeats = draftSeats.map(({ req, expert, role }) => {
-    const runtime = normalizeRuntime(
-      runtimeByRole.get(role) ?? runtimeOverrides['*'] ?? req.runtime ?? expert.runtime,
-      `seat "${role}"`
+    if (requestedSeats.length === 0) {
+      throw new Error('Specify at least one expert or a --formation when preparing a squad.');
+    }
+
+    const usedRoles = new Set();
+    for (const req of requestedSeats) {
+      if (req.role) {
+        if (usedRoles.has(req.role)) {
+          throw new Error(`Duplicate role "${req.role}" in squad "${squadName}".`);
+        }
+        usedRoles.add(req.role);
+      }
+    }
+
+    const draftSeats = requestedSeats.map((req) => {
+      const expert = resolveExpert(workspace, req.expert);
+      const role = req.role ?? deriveDefaultRole(expert.id, usedRoles);
+      return { req, expert, role };
+    });
+
+    const runtimeByRole = resolveSeatOverrides(
+      draftSeats.map((d) => ({ role: d.role, expert: d.expert.id })),
+      runtimeOverrides,
+      '--runtime'
     );
-    const model = modelByRole.get(role) ?? modelOverrides['*'] ?? req.model ?? expert.model;
-    const peerName = `${squadName}.${role}`;
-    const briefPath = path.join(squadDir, 'members', `${role}.md`);
+    const modelByRole = resolveSeatOverrides(
+      draftSeats.map((d) => ({ role: d.role, expert: d.expert.id })),
+      modelOverrides,
+      '--model'
+    );
 
-    return {
-      role,
-      expert: expert.id,
-      expertTitle: expert.title,
-      runtime,
-      ...(model ? { model } : {}),
-      peerName,
-      peerId: null,
-      cwd: workspace,
-      briefPath,
-      kickoffMessageId: null,
-      state: 'pending',
-      _expertObj: expert,
-    };
-  });
+    const resolvedSeats = draftSeats.map(({ req, expert, role }) => {
+      const runtime = normalizeRuntime(
+        runtimeByRole.get(role) ?? runtimeOverrides['*'] ?? req.runtime ?? expert.runtime,
+        `seat "${role}"`
+      );
+      const model = modelByRole.get(role) ?? modelOverrides['*'] ?? req.model ?? expert.model;
+      const peerName = `${squadName}.${role}`;
+      const briefPath = path.join(squadDir, 'members', `${role}.md`);
 
-  const createdAt = new Date().toISOString();
-  const charterPath = path.join(squadDir, 'CHARTER.md');
-  const logPath = path.join(squadDir, 'log.md');
-  const artifactsDir = path.join(squadDir, 'artifacts');
-  const membersDir = path.join(squadDir, 'members');
+      return {
+        role,
+        expert: expert.id,
+        expertTitle: expert.title,
+        runtime,
+        ...(model ? { model } : {}),
+        peerName,
+        peerId: null,
+        cwd: workspace,
+        briefPath,
+        kickoffMessageId: null,
+        state: 'pending',
+        _expertObj: expert,
+      };
+    });
 
-  fs.mkdirSync(membersDir, { recursive: true });
-  fs.mkdirSync(artifactsDir, { recursive: true });
+    const createdAt = new Date().toISOString();
+    const charterPath = path.join(squadDir, 'CHARTER.md');
+    const logPath = path.join(squadDir, 'log.md');
+    const artifactsDir = path.join(squadDir, 'artifacts');
+    const membersDir = path.join(squadDir, 'members');
 
-  fs.writeFileSync(
-    charterPath,
-    renderCharter({
-      squadName,
+    const storedSeats = resolvedSeats.map(({ _expertObj, ...rest }) => rest);
+    const squad = {
+      schema: SQUAD_SCHEMA,
+      name: squadName,
       workspace,
-      goal,
-      seats: resolvedSeats,
+      squadDir,
+      status: computeSquadStatus(storedSeats),
+      topology: 'hub-spoke',
+      ...(formationName ? { formation: formationName } : {}),
       createdAt,
-      logPath,
+      updatedAt: createdAt,
+      charter: charterPath,
+      log: logPath,
       artifactsDir,
-    }),
-    'utf8'
-  );
+      seats: storedSeats,
+    };
 
-  for (const seat of resolvedSeats) {
+    const spawnSpecs = storedSeats.map((seat) => ({
+      role: seat.role,
+      expert: seat.expert,
+      runtime: seat.runtime,
+      peerName: seat.peerName,
+      cwd: seat.cwd,
+      ...(seat.model ? { model: seat.model } : {}),
+      briefPath: seat.briefPath,
+      kickoffText: renderKickoffMessage({
+        squadName,
+        seat,
+        charterPath,
+        logPath,
+        artifactsDir,
+      }),
+    }));
+
+    if (dryRun) {
+      return { dryRun: true, squad, spawnSpecs };
+    }
+
+    if (fs.existsSync(squadDir)) {
+      fs.rmSync(squadDir, { recursive: true, force: true });
+    }
+    fs.mkdirSync(membersDir, { recursive: true });
+    fs.mkdirSync(artifactsDir, { recursive: true });
+
     fs.writeFileSync(
-      seat.briefPath,
-      renderMemberBrief({
+      charterPath,
+      renderCharter({
         squadName,
         workspace,
-        seat,
-        expert: seat._expertObj,
-        charterPath,
+        goal,
+        seats: resolvedSeats,
+        createdAt,
         logPath,
         artifactsDir,
       }),
       'utf8'
     );
-  }
 
-  const initialLog = `# Squad Log — ${squadName}\n\n> Append-only bulletin board. Add dated one-liners at the bottom; never rewrite past lines.\n\n${formatLogEntry({
-    timestamp: createdAt,
-    who: 'Main',
-    text: `Prepared squad "${squadName}" with seats: ${resolvedSeats.map((s) => `${s.role} (${s.expert}/${s.runtime})`).join(', ')}.${goal ? ` Goal: ${goal}` : ''}`,
-  })}`;
-  fs.writeFileSync(logPath, initialLog, 'utf8');
+    for (const seat of resolvedSeats) {
+      fs.writeFileSync(
+        seat.briefPath,
+        renderMemberBrief({
+          squadName,
+          workspace,
+          seat,
+          expert: seat._expertObj,
+          charterPath,
+          logPath,
+          artifactsDir,
+        }),
+        'utf8'
+      );
+    }
 
-  const storedSeats = resolvedSeats.map(({ _expertObj, ...rest }) => rest);
-  const squad = {
-    schema: SQUAD_SCHEMA,
-    name: squadName,
-    workspace,
-    squadDir,
-    status: 'preparing',
-    topology: 'hub-spoke',
-    ...(formationName ? { formation: formationName } : {}),
-    createdAt,
-    updatedAt: createdAt,
-    charter: charterPath,
-    log: logPath,
-    artifactsDir,
-    seats: storedSeats,
+    const initialLog = `# Squad Log — ${squadName}\n\n> Append-only bulletin board. Add dated one-liners at the bottom; never rewrite past lines.\n\n${formatLogEntry({
+      timestamp: createdAt,
+      who: 'Main',
+      text: `Prepared squad "${squadName}" with seats: ${resolvedSeats.map((s) => `${s.role} (${s.expert}/${s.runtime})`).join(', ')}.${goal ? ` Goal: ${goal}` : ''}`,
+    })}`;
+    fs.writeFileSync(logPath, initialLog, 'utf8');
+    writeJsonAtomic(manifestPath, squad);
+
+    return { dryRun: false, squad, spawnSpecs };
   };
-  writeJsonAtomic(manifestPath, squad);
 
-  const spawnSpecs = storedSeats.map((seat) => ({
-    role: seat.role,
-    expert: seat.expert,
-    runtime: seat.runtime,
-    peerName: seat.peerName,
-    cwd: seat.cwd,
-    ...(seat.model ? { model: seat.model } : {}),
-    briefPath: seat.briefPath,
-    kickoffText: renderKickoffMessage({
-      squadName,
-      seat,
-      charterPath,
-      logPath,
-      artifactsDir,
-    }),
-  }));
+  return dryRun ? buildPlan() : withSquadLock(squadDir, buildPlan);
+}
 
-  return { squad, spawnSpecs };
+export function bindSeats({ cwd = process.cwd(), squadName, bindings }) {
+  if (!Array.isArray(bindings) || bindings.length === 0) {
+    throw new Error('Provide at least one seat binding (--role <role> --peer-id <uuid> or <role>=<uuid>).');
+  }
+  const squadDir = getSquadDir(cwd, squadName);
+  return withSquadLock(squadDir, () => {
+    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    const now = new Date().toISOString();
+    const bound = [];
+
+    for (const item of bindings) {
+      const role = validateSlug(item.role, 'role');
+      const peerId = validateUuid(item.peerId, 'peer-id');
+      const seat = squad.seats.find((s) => s.role === role);
+      if (!seat) {
+        throw new Error(`Role "${role}" not found in squad "${squadName}".`);
+      }
+      const duplicate = squad.seats.find(
+        (s) => s.role !== role && s.state !== 'retired' && s.peerId === peerId
+      );
+      if (duplicate) {
+        throw new Error(
+          `Peer UUID "${peerId}" is already bound to seat "${duplicate.role}" in squad "${squadName}".`
+        );
+      }
+
+      seat.peerId = peerId;
+      seat.state = 'active';
+      seat.boundAt = now;
+      delete seat.retiredAt;
+      delete seat.retiredReason;
+      if (item.kickoffMessageId) {
+        seat.kickoffMessageId = String(item.kickoffMessageId).trim();
+      }
+      bound.push(seat);
+    }
+
+    squad.status = computeSquadStatus(squad.seats);
+    squad.updatedAt = now;
+    writeJsonAtomic(manifestPath, squad);
+    updateCharterFile(squad);
+
+    const logLines = bound
+      .map((seat) =>
+        formatLogEntry({
+          timestamp: now,
+          who: 'Main',
+          text: `Bound seat "${seat.role}" (${seat.peerName}) to peer ${seat.peerId}.`,
+        })
+      )
+      .join('');
+    fs.appendFileSync(squad.log, logLines, 'utf8');
+
+    return { squad, seat: bound[0], boundSeats: bound };
+  });
 }
 
 export function bindSeat({ cwd = process.cwd(), squadName, role, peerId, kickoffMessageId }) {
-  validateSlug(role, 'role');
-  if (!peerId || typeof peerId !== 'string' || !peerId.trim()) {
-    throw new Error('Missing required --peer-id.');
-  }
-  const { squad, manifestPath } = loadSquadFile(cwd, squadName);
-  const seat = squad.seats.find((s) => s.role === role);
-  if (!seat) {
-    throw new Error(`Role "${role}" not found in squad "${squadName}".`);
-  }
-
-  const now = new Date().toISOString();
-  seat.peerId = peerId.trim();
-  seat.state = 'active';
-  seat.boundAt = now;
-  delete seat.retiredAt;
-  delete seat.retiredReason;
-  if (kickoffMessageId) {
-    seat.kickoffMessageId = kickoffMessageId.trim();
-  }
-
-  if (squad.seats.some((s) => s.state === 'active')) {
-    squad.status = 'active';
-  }
-  squad.updatedAt = now;
-  writeJsonAtomic(manifestPath, squad);
-  updateCharterFile(squad);
-
-  fs.appendFileSync(
-    squad.log,
-    formatLogEntry({
-      timestamp: now,
-      who: 'Main',
-      text: `Bound seat "${role}" (${seat.peerName}) to peer ${seat.peerId}.`,
-    }),
-    'utf8'
-  );
-
-  return { squad, seat };
+  return bindSeats({ cwd, squadName, bindings: [{ role, peerId, kickoffMessageId }] });
 }
 
 export function getSquadStatus({ cwd = process.cwd(), squadName }) {
   const { squad } = loadSquadFile(cwd, squadName);
+  const seats = squad.seats.map((seat) => ({
+    ...seat,
+    kickoffText: renderKickoffMessage({
+      squadName: squad.name,
+      seat,
+      charterPath: squad.charter,
+      logPath: squad.log,
+      artifactsDir: squad.artifactsDir,
+    }),
+  }));
   return {
-    squad,
+    squad: { ...squad, seats },
     filesExist: {
       charter: fs.existsSync(squad.charter),
       log: fs.existsSync(squad.log),
@@ -388,256 +502,283 @@ export function listSquads({ cwd = process.cwd(), all = false } = {}) {
 }
 
 export function parkSquad({ cwd = process.cwd(), squadName, note = '' }) {
-  const { squad, manifestPath } = loadSquadFile(cwd, squadName);
-  const now = new Date().toISOString();
+  const squadDir = getSquadDir(cwd, squadName);
+  return withSquadLock(squadDir, () => {
+    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    const now = new Date().toISOString();
 
-  const seatsToStop = [];
-  for (const seat of squad.seats) {
-    if (seat.state === 'active') {
-      seat.state = 'parked';
-      seat.parkedAt = now;
-      if (seat.peerId) {
-        seatsToStop.push({
-          role: seat.role,
-          peerName: seat.peerName,
-          peerId: seat.peerId,
-          runtime: seat.runtime,
-        });
+    const newlyParked = [];
+    for (const seat of squad.seats) {
+      if (seat.state === 'active') {
+        seat.state = 'parked';
+        seat.parkedAt = now;
+        if (seat.peerId) {
+          newlyParked.push({
+            role: seat.role,
+            peerName: seat.peerName,
+            peerId: seat.peerId,
+            runtime: seat.runtime,
+          });
+        }
       }
     }
-  }
 
-  const alreadyParked = squad.status === 'parked' && seatsToStop.length === 0;
-  squad.status = 'parked';
-  squad.parkedAt = now;
-  squad.updatedAt = now;
-  writeJsonAtomic(manifestPath, squad);
-  updateCharterFile(squad);
+    const parkedSeats = squad.seats
+      .filter((s) => s.state === 'parked' && s.peerId)
+      .map((s) => ({
+        role: s.role,
+        peerName: s.peerName,
+        peerId: s.peerId,
+        runtime: s.runtime,
+      }));
 
-  if (!alreadyParked || note) {
-    fs.appendFileSync(
-      squad.log,
-      formatLogEntry({
-        timestamp: now,
-        who: 'Main',
-        text: `Parked squad "${squadName}" (${seatsToStop.length} active seat(s) to stop).${note ? ` Note: ${note}` : ''}`,
-      }),
-      'utf8'
-    );
-  }
+    const alreadyParked = newlyParked.length === 0 && parkedSeats.length > 0;
+    squad.status = computeSquadStatus(squad.seats);
+    squad.parkedAt = now;
+    squad.updatedAt = now;
+    writeJsonAtomic(manifestPath, squad);
+    updateCharterFile(squad);
 
-  return { squad, seatsToStop, alreadyParked };
+    if (newlyParked.length > 0 || note) {
+      fs.appendFileSync(
+        squad.log,
+        formatLogEntry({
+          timestamp: now,
+          who: 'Main',
+          text: `Parked squad "${squadName}" (${parkedSeats.length} bound seat(s)).${note ? ` Note: ${note}` : ''}`,
+        }),
+        'utf8'
+      );
+    }
+
+    return {
+      squad,
+      seatsToStop: parkedSeats,
+      newlyParkedSeats: newlyParked,
+      alreadyParked,
+    };
+  });
 }
 
 export function regroupSquad({ cwd = process.cwd(), squadName, focus = '' }) {
-  const { squad, manifestPath } = loadSquadFile(cwd, squadName);
-  const now = new Date().toISOString();
+  const squadDir = getSquadDir(cwd, squadName);
+  return withSquadLock(squadDir, () => {
+    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    const now = new Date().toISOString();
 
-  const seatsToWake = [];
-  const pendingSeats = [];
+    const seatsToWake = [];
+    const pendingSeats = [];
 
-  for (const seat of squad.seats) {
-    if ((seat.state === 'parked' || seat.state === 'active') && seat.peerId) {
-      seat.state = 'active';
-      seatsToWake.push({
-        role: seat.role,
-        expert: seat.expert,
-        peerName: seat.peerName,
-        peerId: seat.peerId,
-        runtime: seat.runtime,
-        cwd: seat.cwd,
-        ...(seat.model ? { model: seat.model } : {}),
-        briefPath: seat.briefPath,
-        reminderText: renderRegroupMessage({
-          squadName,
-          seat,
-          charterPath: squad.charter,
-          focus,
-        }),
-      });
-    } else if (seat.state === 'pending' || (!seat.peerId && seat.state !== 'retired')) {
-      pendingSeats.push({
-        role: seat.role,
-        expert: seat.expert,
-        runtime: seat.runtime,
-        peerName: seat.peerName,
-        cwd: seat.cwd,
-        ...(seat.model ? { model: seat.model } : {}),
-        briefPath: seat.briefPath,
-      });
+    for (const seat of squad.seats) {
+      if ((seat.state === 'parked' || seat.state === 'active') && seat.peerId) {
+        seat.state = 'active';
+        seatsToWake.push({
+          role: seat.role,
+          expert: seat.expert,
+          peerName: seat.peerName,
+          peerId: seat.peerId,
+          runtime: seat.runtime,
+          cwd: seat.cwd,
+          ...(seat.model ? { model: seat.model } : {}),
+          briefPath: seat.briefPath,
+          reminderText: renderRegroupMessage({
+            squadName,
+            seat,
+            charterPath: squad.charter,
+            focus,
+          }),
+        });
+      } else if (seat.state === 'pending' || (!seat.peerId && seat.state !== 'retired')) {
+        pendingSeats.push({
+          role: seat.role,
+          expert: seat.expert,
+          runtime: seat.runtime,
+          peerName: seat.peerName,
+          cwd: seat.cwd,
+          ...(seat.model ? { model: seat.model } : {}),
+          briefPath: seat.briefPath,
+        });
+      }
     }
-  }
 
-  if (seatsToWake.length > 0) {
-    squad.status = 'active';
-    squad.regroupedAt = now;
-  } else if (pendingSeats.length > 0) {
-    squad.status = 'preparing';
-  }
-  squad.updatedAt = now;
-  writeJsonAtomic(manifestPath, squad);
-  updateCharterFile(squad);
+    squad.status = computeSquadStatus(squad.seats);
+    if (seatsToWake.length > 0) {
+      squad.regroupedAt = now;
+    }
+    squad.updatedAt = now;
+    writeJsonAtomic(manifestPath, squad);
+    updateCharterFile(squad);
 
-  if (seatsToWake.length > 0) {
+    if (seatsToWake.length > 0) {
+      fs.appendFileSync(
+        squad.log,
+        formatLogEntry({
+          timestamp: now,
+          who: 'Main',
+          text: `Regrouping squad "${squadName}" (${seatsToWake.length} seat(s)).${focus ? ` Focus: ${focus}` : ''}`,
+        }),
+        'utf8'
+      );
+    }
+
+    return { squad, seatsToWake, pendingSeats };
+  });
+}
+
+export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtime, model }) {
+  const squadDir = getSquadDir(cwd, squadName);
+  return withSquadLock(squadDir, () => {
+    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    const parsed = parseSeatInput(expertId);
+    if (role && parsed.role && role !== parsed.role) {
+      throw new Error(
+        `Conflicting role specification: positional "${expertId}" and --role "${role}". Specify one.`
+      );
+    }
+    const effectiveExpertId = parsed.expert;
+    const effectiveRole = role ?? parsed.role;
+    const expert = resolveExpert(squad.workspace, effectiveExpertId);
+    const usedRoles = new Set(squad.seats.map((s) => s.role));
+
+    let resolvedRole;
+    if (effectiveRole) {
+      validateSlug(effectiveRole, 'role');
+      if (usedRoles.has(effectiveRole)) {
+        throw new Error(`Role "${effectiveRole}" already exists in squad "${squadName}". Choose a distinct --role.`);
+      }
+      resolvedRole = effectiveRole;
+    } else {
+      resolvedRole = deriveDefaultRole(expert.id, usedRoles);
+    }
+
+    const resolvedRuntime = normalizeRuntime(runtime ?? expert.runtime, `seat "${resolvedRole}"`);
+    const resolvedModel = model ?? expert.model;
+    const peerName = `${squadName}.${resolvedRole}`;
+    const briefPath = path.join(squadDir, 'members', `${resolvedRole}.md`);
+    const now = new Date().toISOString();
+
+    const seat = {
+      role: resolvedRole,
+      expert: expert.id,
+      expertTitle: expert.title,
+      runtime: resolvedRuntime,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      peerName,
+      peerId: null,
+      cwd: squad.workspace,
+      briefPath,
+      kickoffMessageId: null,
+      state: 'pending',
+      addedAt: now,
+    };
+
+    fs.writeFileSync(
+      briefPath,
+      renderMemberBrief({
+        squadName,
+        workspace: squad.workspace,
+        seat,
+        expert,
+        charterPath: squad.charter,
+        logPath: squad.log,
+        artifactsDir: squad.artifactsDir,
+      }),
+      'utf8'
+    );
+
+    squad.seats.push(seat);
+    squad.status = computeSquadStatus(squad.seats);
+    squad.updatedAt = now;
+    writeJsonAtomic(manifestPath, squad);
+    updateCharterFile(squad);
+
     fs.appendFileSync(
       squad.log,
       formatLogEntry({
         timestamp: now,
         who: 'Main',
-        text: `Regrouping squad "${squadName}" (${seatsToWake.length} seat(s)).${focus ? ` Focus: ${focus}` : ''}`,
+        text: `Added seat "${resolvedRole}" (${expert.id}/${resolvedRuntime}) to squad "${squadName}".`,
       }),
       'utf8'
     );
-  }
 
-  return { squad, seatsToWake, pendingSeats };
-}
+    const spawnSpec = {
+      role: seat.role,
+      expert: seat.expert,
+      runtime: seat.runtime,
+      peerName: seat.peerName,
+      cwd: seat.cwd,
+      ...(seat.model ? { model: seat.model } : {}),
+      briefPath: seat.briefPath,
+      kickoffText: renderKickoffMessage({
+        squadName,
+        seat,
+        charterPath: squad.charter,
+        logPath: squad.log,
+        artifactsDir: squad.artifactsDir,
+      }),
+    };
 
-export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtime, model }) {
-  const { squad, squadDir, manifestPath } = loadSquadFile(cwd, squadName);
-  const parsed = parseSeatInput(expertId);
-  const effectiveExpertId = parsed.expert;
-  const effectiveRole = role ?? parsed.role;
-  const expert = resolveExpert(squad.workspace, effectiveExpertId);
-  const usedRoles = new Set(squad.seats.map((s) => s.role));
-
-  let resolvedRole;
-  if (effectiveRole) {
-    validateSlug(effectiveRole, 'role');
-    if (usedRoles.has(effectiveRole)) {
-      throw new Error(`Role "${effectiveRole}" already exists in squad "${squadName}". Choose a distinct --role.`);
-    }
-    resolvedRole = effectiveRole;
-  } else {
-    resolvedRole = deriveDefaultRole(expert.id, usedRoles);
-  }
-
-  const resolvedRuntime = normalizeRuntime(runtime ?? expert.runtime, `seat "${resolvedRole}"`);
-  const resolvedModel = model ?? expert.model;
-  const peerName = `${squadName}.${resolvedRole}`;
-  const briefPath = path.join(squadDir, 'members', `${resolvedRole}.md`);
-  const now = new Date().toISOString();
-
-  const seat = {
-    role: resolvedRole,
-    expert: expert.id,
-    expertTitle: expert.title,
-    runtime: resolvedRuntime,
-    ...(resolvedModel ? { model: resolvedModel } : {}),
-    peerName,
-    peerId: null,
-    cwd: squad.workspace,
-    briefPath,
-    kickoffMessageId: null,
-    state: 'pending',
-    addedAt: now,
-  };
-
-  fs.writeFileSync(
-    briefPath,
-    renderMemberBrief({
-      squadName,
-      workspace: squad.workspace,
-      seat,
-      expert,
-      charterPath: squad.charter,
-      logPath: squad.log,
-      artifactsDir: squad.artifactsDir,
-    }),
-    'utf8'
-  );
-
-  squad.seats.push(seat);
-  squad.updatedAt = now;
-  writeJsonAtomic(manifestPath, squad);
-  updateCharterFile(squad);
-
-  fs.appendFileSync(
-    squad.log,
-    formatLogEntry({
-      timestamp: now,
-      who: 'Main',
-      text: `Added seat "${resolvedRole}" (${expert.id}/${resolvedRuntime}) to squad "${squadName}".`,
-    }),
-    'utf8'
-  );
-
-  const spawnSpec = {
-    role: seat.role,
-    expert: seat.expert,
-    runtime: seat.runtime,
-    peerName: seat.peerName,
-    cwd: seat.cwd,
-    ...(seat.model ? { model: seat.model } : {}),
-    briefPath: seat.briefPath,
-    kickoffText: renderKickoffMessage({
-      squadName,
-      seat,
-      charterPath: squad.charter,
-      logPath: squad.log,
-      artifactsDir: squad.artifactsDir,
-    }),
-  };
-
-  return { squad, seat, spawnSpec };
+    return { squad, seat, spawnSpec };
+  });
 }
 
 export function retireSeat({ cwd = process.cwd(), squadName, role, reason = '' }) {
   validateSlug(role, 'role');
-  const { squad, manifestPath } = loadSquadFile(cwd, squadName);
-  const seat = squad.seats.find((s) => s.role === role);
-  if (!seat) {
-    throw new Error(`Role "${role}" not found in squad "${squadName}".`);
-  }
+  const squadDir = getSquadDir(cwd, squadName);
+  return withSquadLock(squadDir, () => {
+    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    const seat = squad.seats.find((s) => s.role === role);
+    if (!seat) {
+      throw new Error(`Role "${role}" not found in squad "${squadName}".`);
+    }
 
-  if (seat.state === 'retired') {
-    return { squad, seat, stopTarget: null, alreadyRetired: true };
-  }
+    const stopTarget = seat.peerId
+      ? { role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime }
+      : null;
 
-  const now = new Date().toISOString();
-  const wasActive = seat.state === 'active';
-  seat.state = 'retired';
-  seat.retiredAt = now;
-  if (reason) seat.retiredReason = reason;
+    if (seat.state === 'retired') {
+      return { squad, seat, stopTarget, alreadyRetired: true };
+    }
 
-  const hasLiveSeats = squad.seats.some((s) => s.state === 'active' || s.state === 'parked' || s.state === 'pending');
-  if (!hasLiveSeats) {
-    squad.status = 'retired';
-  } else if (!squad.seats.some((s) => s.state === 'active') && squad.seats.some((s) => s.state === 'parked')) {
-    squad.status = 'parked';
-  }
+    const now = new Date().toISOString();
+    seat.state = 'retired';
+    seat.retiredAt = now;
+    if (reason) seat.retiredReason = reason;
 
-  squad.updatedAt = now;
-  writeJsonAtomic(manifestPath, squad);
-  updateCharterFile(squad);
+    squad.status = computeSquadStatus(squad.seats);
+    squad.updatedAt = now;
+    writeJsonAtomic(manifestPath, squad);
+    updateCharterFile(squad);
 
-  fs.appendFileSync(
-    squad.log,
-    formatLogEntry({
-      timestamp: now,
-      who: 'Main',
-      text: `Retired seat "${role}" (${seat.peerName}).${reason ? ` Reason: ${reason}` : ''}`,
-    }),
-    'utf8'
-  );
+    fs.appendFileSync(
+      squad.log,
+      formatLogEntry({
+        timestamp: now,
+        who: 'Main',
+        text: `Retired seat "${role}" (${seat.peerName}).${reason ? ` Reason: ${reason}` : ''}`,
+      }),
+      'utf8'
+    );
 
-  return {
-    squad,
-    seat,
-    alreadyRetired: false,
-    stopTarget:
-      wasActive && seat.peerId
-        ? { role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime }
-        : null,
-  };
+    return {
+      squad,
+      seat,
+      alreadyRetired: false,
+      stopTarget,
+    };
+  });
 }
 
 export function appendSquadLog({ cwd = process.cwd(), squadName, who = 'Main', text }) {
   if (!text || !String(text).trim()) {
     throw new Error('Missing required --text for log entry.');
   }
-  const { squad } = loadSquadFile(cwd, squadName);
-  const entry = formatLogEntry({ who, text });
-  fs.appendFileSync(squad.log, entry, 'utf8');
-  return { logPath: squad.log, entry: entry.trim() };
+  const squadDir = getSquadDir(cwd, squadName);
+  return withSquadLock(squadDir, () => {
+    const { squad } = loadSquadFile(cwd, squadName);
+    const entry = formatLogEntry({ who, text });
+    fs.appendFileSync(squad.log, entry, 'utf8');
+    return { logPath: squad.log, entry: entry.trim() };
+  });
 }

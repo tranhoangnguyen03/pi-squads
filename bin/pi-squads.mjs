@@ -1,5 +1,4 @@
 #!/usr/bin/env node
 import { runCli } from '../src/cli.mjs';
 
-const exitCode = await runCli(process.argv.slice(2));
-process.exit(exitCode);
+process.exitCode = await runCli(process.argv.slice(2));

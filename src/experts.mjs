@@ -105,13 +105,6 @@ export function listExperts(cwd = process.cwd()) {
 
 export function resolveExpert(cwd, id) {
   validateSlug(id, 'expert id');
-  for (const { source, dir } of getExpertSearchDirs(cwd)) {
-    const candidate = path.join(dir, `${id}.md`);
-    if (fs.existsSync(candidate)) {
-      const loaded = loadExpertFile(candidate, source);
-      if (loaded.id === id) return loaded;
-    }
-  }
   const all = listExperts(cwd);
   const matched = all.find((e) => e.id === id);
   if (matched) return matched;

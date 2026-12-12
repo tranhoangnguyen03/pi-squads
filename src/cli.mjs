@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import { canonicalizeWorkspace, getPackageRoot, getSquadsHome } from './paths.mj
 import {
   addSeat,
   appendSquadLog,
-  bindSeat,
+  bindSeats,
   getSquadStatus,
   listSquads,
   parkSquad,
@@ -23,15 +24,15 @@ Usage:
   pi-squads formations [--cwd <dir>] [--json]
   pi-squads list [--cwd <dir>] [--all] [--json]
   pi-squads prepare <squad> [role:expert | expert ...] [--formation <name>] [--goal <text>]
-                    [--runtime <pi|agy | role=pi|agy>] [--model <id | role=id>] [--cwd <dir>] [--json]
-  pi-squads bind <squad> --role <role> --peer-id <uuid> [--kickoff-msg-id <id>] [--cwd <dir>] [--json]
+                    [--runtime <pi|agy | role=pi|agy>] [--model <id | role=id>] [--dry-run] [--cwd <dir>] [--json]
+  pi-squads bind <squad> (<role>=<uuid> ... | --role <role> --peer-id <uuid>) [--kickoff-msg-id <id>] [--cwd <dir>] [--json]
   pi-squads status <squad> [--cwd <dir>] [--json]
   pi-squads park <squad> [--note <text>] [--cwd <dir>] [--json]
   pi-squads regroup <squad> [--focus <text>] [--cwd <dir>] [--json]
   pi-squads add <squad> <role:expert | expert> [--role <alias>] [--runtime <pi|agy>] [--model <id>] [--cwd <dir>] [--json]
   pi-squads retire <squad> --role <role> [--reason <text>] [--cwd <dir>] [--json]
   pi-squads log <squad> --who <name> --text <entry> [--cwd <dir>] [--json]
-  pi-squads install-agy [--target <dir>] [--json]
+  pi-squads install-agy [--target <plugin-dir>] [--json]
 
 Storage:
   Private global home defaults to ~/.pi-squads (override via PI_SQUADS_HOME).
@@ -78,6 +79,10 @@ function parseArgs(argv) {
     }
     if (rawArg === '--all') {
       flags.all = true;
+      continue;
+    }
+    if (rawArg === '--dry-run') {
+      flags.dryRun = true;
       continue;
     }
 
@@ -131,26 +136,100 @@ function parseArgs(argv) {
   return { positionals, flags };
 }
 
+function pathsOverlap(a, b) {
+  const ca = canonicalizeWorkspace(a);
+  const cb = canonicalizeWorkspace(b);
+  const na = process.platform === 'win32' ? ca.toLowerCase() : ca;
+  const nb = process.platform === 'win32' ? cb.toLowerCase() : cb;
+  if (na === nb) return true;
+  const relAB = path.relative(na, nb);
+  const relBA = path.relative(nb, na);
+  return (
+    (relAB && !relAB.startsWith('..') && !path.isAbsolute(relAB)) ||
+    (relBA && !relBA.startsWith('..') && !path.isAbsolute(relBA))
+  );
+}
+
+function isOwnedPiSquadsPluginDir(dirPath) {
+  const manifestPath = path.join(dirPath, 'plugin.json');
+  if (!fs.existsSync(manifestPath)) return false;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    return manifest?.name === 'pi-squads';
+  } catch {
+    return false;
+  }
+}
+
 function installAntigravityPlugin(targetDir) {
   const pkgRoot = getPackageRoot();
   const dest = targetDir
     ? path.resolve(targetDir)
     : path.join(os.homedir(), '.gemini', 'config', 'plugins', 'pi-squads');
-  const pluginSrc = path.join(pkgRoot, 'plugins', 'antigravity');
 
-  fs.rmSync(dest, { recursive: true, force: true });
-  fs.mkdirSync(dest, { recursive: true });
-  fs.cpSync(pluginSrc, dest, { recursive: true });
-  for (const dirName of ['bin', 'src', 'catalog']) {
-    fs.cpSync(path.join(pkgRoot, dirName), path.join(dest, dirName), { recursive: true });
+  if (pathsOverlap(pkgRoot, dest)) {
+    throw new Error(
+      `Refusing to install into "${dest}" because it overlaps the running pi-squads source directory ("${pkgRoot}").`
+    );
   }
-  const binPath = path.join(dest, 'bin', 'pi-squads.mjs');
+
+  // Detect source layout: repo checkout (plugins/antigravity) vs already-installed plugin (plugin.json at root)
+  const repoPluginSrc = path.join(pkgRoot, 'plugins', 'antigravity');
+  const isRepoLayout = fs.existsSync(path.join(repoPluginSrc, 'plugin.json'));
+  const isInstalledLayout = !isRepoLayout && isOwnedPiSquadsPluginDir(pkgRoot);
+  if (!isRepoLayout && !isInstalledLayout) {
+    throw new Error(`Could not locate Antigravity plugin files under "${pkgRoot}".`);
+  }
+
+  if (fs.existsSync(dest)) {
+    const entries = fs.readdirSync(dest);
+    if (entries.length > 0 && !isOwnedPiSquadsPluginDir(dest)) {
+      throw new Error(
+        `Refusing to overwrite non-empty directory "${dest}" because it is not an existing pi-squads plugin (missing plugin.json with name "pi-squads"). Pass the exact plugin directory path (e.g. ~/.gemini/config/plugins/pi-squads).`
+      );
+    }
+  }
+
+  const parentDir = path.dirname(dest);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const stageDir = path.join(parentDir, `.pi-squads-stage-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  let backupDir = null;
+
   try {
-    fs.chmodSync(binPath, 0o755);
-  } catch {
-    // Ignore chmod failures on filesystems that do not support POSIX modes
+    fs.mkdirSync(stageDir, { recursive: true });
+    if (isRepoLayout) {
+      fs.cpSync(repoPluginSrc, stageDir, { recursive: true });
+    } else {
+      fs.copyFileSync(path.join(pkgRoot, 'plugin.json'), path.join(stageDir, 'plugin.json'));
+      fs.cpSync(path.join(pkgRoot, 'skills'), path.join(stageDir, 'skills'), { recursive: true });
+    }
+    for (const dirName of ['bin', 'src', 'catalog']) {
+      fs.cpSync(path.join(pkgRoot, dirName), path.join(stageDir, dirName), { recursive: true });
+    }
+    const stagedBin = path.join(stageDir, 'bin', 'pi-squads.mjs');
+    try {
+      fs.chmodSync(stagedBin, 0o755);
+    } catch {
+      // Ignore on filesystems without POSIX modes
+    }
+
+    if (fs.existsSync(dest)) {
+      backupDir = path.join(parentDir, `.pi-squads-bak-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+      fs.renameSync(dest, backupDir);
+    }
+    fs.renameSync(stageDir, dest);
+    if (backupDir) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    if (backupDir && fs.existsSync(backupDir) && !fs.existsSync(dest)) {
+      fs.renameSync(backupDir, dest);
+    }
+    throw err;
   }
-  return { pluginDir: dest, cliPath: binPath };
+
+  return { pluginDir: dest, cliPath: path.join(dest, 'bin', 'pi-squads.mjs') };
 }
 
 function writeOut(io, jsonMode, payload, humanText) {
@@ -219,9 +298,10 @@ export async function runCli(
         goal: flags.goal || '',
         runtimeOverrides: flags.runtimeMap,
         modelOverrides: flags.modelMap,
+        dryRun: Boolean(flags.dryRun),
       });
       const lines = [
-        `Prepared squad "${result.squad.name}" in ${result.squad.squadDir}`,
+        `${result.dryRun ? '[dry-run] Planned' : 'Prepared'} squad "${result.squad.name}" in ${result.squad.squadDir}`,
         `Charter: ${result.squad.charter}`,
         ...result.spawnSpecs.map((s) => `- ${s.peerName} (${s.expert}, runtime=${s.runtime}) -> ${s.briefPath}`),
       ];
@@ -230,23 +310,27 @@ export async function runCli(
     }
 
     if (cmd === 'bind') {
-      const [squadName] = rest;
-      if (!squadName || !flags.role || !flags.peerId) {
-        throw new Error('Usage: pi-squads bind <squad> --role <role> --peer-id <uuid> [--kickoff-msg-id <id>]');
+      const [squadName, ...pairArgs] = rest;
+      if (!squadName) {
+        throw new Error('Usage: pi-squads bind <squad> (<role>=<uuid> ... | --role <role> --peer-id <uuid>)');
       }
-      const result = bindSeat({
-        cwd,
-        squadName,
-        role: flags.role,
-        peerId: flags.peerId,
-        kickoffMessageId: flags.kickoffMsgId,
-      });
-      writeOut(
-        io,
-        jsonMode,
-        result,
-        `Bound ${result.seat.peerName} -> ${result.seat.peerId} (squad status: ${result.squad.status})`
-      );
+      const bindings = [];
+      if (flags.role || flags.peerId) {
+        if (!flags.role || !flags.peerId) {
+          throw new Error('Provide both --role and --peer-id (or use <role>=<uuid> positional pairs).');
+        }
+        bindings.push({ role: flags.role, peerId: flags.peerId, kickoffMessageId: flags.kickoffMsgId });
+      }
+      for (const pair of pairArgs) {
+        const kv = splitKeyValue(pair);
+        if (!kv || !kv[0] || !kv[1]) {
+          throw new Error(`Invalid bind argument "${pair}". Expected "<role>=<uuid>".`);
+        }
+        bindings.push({ role: kv[0], peerId: kv[1] });
+      }
+      const result = bindSeats({ cwd, squadName, bindings });
+      const summary = result.boundSeats.map((s) => `${s.peerName} -> ${s.peerId}`).join(', ');
+      writeOut(io, jsonMode, result, `Bound ${summary} (squad status: ${result.squad.status})`);
       return 0;
     }
 
@@ -271,7 +355,7 @@ export async function runCli(
       const result = parkSquad({ cwd, squadName, note: flags.note || '' });
       const lines = [
         result.alreadyParked
-          ? `Squad "${result.squad.name}" is already parked.`
+          ? `Squad "${result.squad.name}" is already parked (${result.seatsToStop.length} bound seat(s) listed for stop verification).`
           : `Marked squad "${result.squad.name}" as parked.`,
         ...result.seatsToStop.map((s) => `- stop ${s.peerName} (${s.runtime}, id=${s.peerId})`),
       ];
@@ -293,8 +377,11 @@ export async function runCli(
     }
 
     if (cmd === 'add') {
-      const [squadName, expertId] = rest;
+      const [squadName, expertId, ...extra] = rest;
       if (!squadName || !expertId) throw new Error('Usage: pi-squads add <squad> <expert> [--role <alias>]');
+      if (extra.length > 0) {
+        throw new Error(`Unexpected extra arguments to "add": ${extra.join(' ')}. Add one seat per call.`);
+      }
       if (flags.hasScopedRuntime) {
         throw new Error('For "add", pass --runtime <pi|agy> directly (without "role=").');
       }
@@ -327,7 +414,7 @@ export async function runCli(
         jsonMode,
         result,
         result.alreadyRetired
-          ? `Seat "${result.seat.role}" is already retired.`
+          ? `Seat "${result.seat.role}" is already retired.${result.stopTarget ? ` (Stop id=${result.stopTarget.peerId} if still running.)` : ''}`
           : `Retired seat "${result.seat.role}" (${result.seat.peerName})${result.stopTarget ? ` — stop id=${result.stopTarget.peerId}` : ''}`
       );
       return 0;

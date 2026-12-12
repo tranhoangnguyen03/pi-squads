@@ -8,6 +8,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const WINDOWS_RESERVED_NAMES = new Set([
+  'con', 'prn', 'aux', 'nul',
+  'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
+  'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9',
+]);
 
 export function getPackageRoot() {
   return path.resolve(__dirname, '..');
@@ -63,6 +68,9 @@ export function validateSlug(value, label = 'name') {
     throw new Error(
       `Invalid ${label} "${value}". Use lowercase letters, digits, hyphens, or underscores (1–64 chars, starting with a letter or digit).`
     );
+  }
+  if (WINDOWS_RESERVED_NAMES.has(value)) {
+    throw new Error(`Invalid ${label} "${value}". Reserved Windows device names are not allowed.`);
   }
   return value;
 }
