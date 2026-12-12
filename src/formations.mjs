@@ -47,9 +47,25 @@ export function listFormations(cwd = process.cwd()) {
 
 export function resolveFormation(cwd, name) {
   validateSlug(name, 'formation name');
-  const all = listFormations(cwd);
-  const matched = all.find((f) => f.name === name);
-  if (matched) return matched;
-  const available = all.map((f) => f.name).join(', ');
+  for (const { source, dir } of getFormationSearchDirs(cwd)) {
+    if (!fs.existsSync(dir)) continue;
+    const directPath = path.join(dir, `${name}.json`);
+    if (fs.existsSync(directPath)) {
+      const loaded = loadFormationFile(directPath, source);
+      if (loaded.name === name) return loaded;
+    }
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (fullPath === directPath) continue;
+      try {
+        const loaded = loadFormationFile(fullPath, source);
+        if (loaded.name === name) return loaded;
+      } catch {
+        // Ignore unrelated invalid files while searching for another formation name
+      }
+    }
+  }
+  const available = listFormations(cwd).map((f) => f.name).join(', ');
   throw new Error(`Unknown formation "${name}". Available formations: ${available || '(none)'}`);
 }

@@ -33,22 +33,44 @@ function sleepSync(ms) {
   Atomics.wait(arr, 0, 0, ms);
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function readLockOwner(lockPath) {
+  try {
+    return JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 function withSquadLock(squadDir, fn) {
   const parentDir = path.dirname(squadDir);
   fs.mkdirSync(parentDir, { recursive: true });
   const lockPath = `${squadDir}.lock`;
+  const token = `${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
+  const payload = JSON.stringify({ pid: process.pid, token });
   const deadline = Date.now() + LOCK_WAIT_MS;
   let fd = null;
 
   while (fd === null) {
     try {
       fd = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+      fs.writeFileSync(fd, `${payload}\n`, 'utf8');
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
       try {
         const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+        const owner = readLockOwner(lockPath);
+        const ownerDead = owner?.pid ? !isPidAlive(owner.pid) : Date.now() - stat.mtimeMs > LOCK_STALE_MS;
+        if (ownerDead && Date.now() - stat.mtimeMs > 100) {
           fs.rmSync(lockPath, { force: true });
           continue;
         }
@@ -71,7 +93,10 @@ function withSquadLock(squadDir, fn) {
       // ignore
     }
     try {
-      fs.rmSync(lockPath, { force: true });
+      const current = readLockOwner(lockPath);
+      if (current?.token === token) {
+        fs.rmSync(lockPath, { force: true });
+      }
     } catch {
       // ignore
     }
@@ -325,25 +350,38 @@ export function prepareSquad({
       return { dryRun: true, squad, spawnSpecs };
     }
 
-    if (fs.existsSync(squadDir)) {
-      fs.rmSync(squadDir, { recursive: true, force: true });
-    }
+    const isRePrepare = fs.existsSync(manifestPath);
     fs.mkdirSync(membersDir, { recursive: true });
     fs.mkdirSync(artifactsDir, { recursive: true });
 
-    fs.writeFileSync(
-      charterPath,
-      renderCharter({
-        squadName,
-        workspace,
-        goal,
-        seats: resolvedSeats,
-        createdAt,
-        logPath,
-        artifactsDir,
-      }),
-      'utf8'
-    );
+    // Remove only stale member briefs for roles dropped during re-prepare; preserve artifacts, log, and charter edits
+    if (isRePrepare) {
+      const nextRoleFiles = new Set(resolvedSeats.map((s) => `${s.role}.md`));
+      for (const entry of fs.readdirSync(membersDir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith('.md') && !nextRoleFiles.has(entry.name)) {
+          fs.rmSync(path.join(membersDir, entry.name), { force: true });
+        }
+      }
+    }
+
+    if (isRePrepare && fs.existsSync(charterPath)) {
+      const existingCharter = fs.readFileSync(charterPath, 'utf8');
+      fs.writeFileSync(charterPath, syncCharterRoster(existingCharter, resolvedSeats), 'utf8');
+    } else {
+      fs.writeFileSync(
+        charterPath,
+        renderCharter({
+          squadName,
+          workspace,
+          goal,
+          seats: resolvedSeats,
+          createdAt,
+          logPath,
+          artifactsDir,
+        }),
+        'utf8'
+      );
+    }
 
     for (const seat of resolvedSeats) {
       fs.writeFileSync(
@@ -361,12 +399,17 @@ export function prepareSquad({
       );
     }
 
-    const initialLog = `# Squad Log — ${squadName}\n\n> Append-only bulletin board. Add dated one-liners at the bottom; never rewrite past lines.\n\n${formatLogEntry({
+    const logEntry = formatLogEntry({
       timestamp: createdAt,
       who: 'Main',
-      text: `Prepared squad "${squadName}" with seats: ${resolvedSeats.map((s) => `${s.role} (${s.expert}/${s.runtime})`).join(', ')}.${goal ? ` Goal: ${goal}` : ''}`,
-    })}`;
-    fs.writeFileSync(logPath, initialLog, 'utf8');
+      text: `${isRePrepare ? 'Re-prepared' : 'Prepared'} squad "${squadName}" with seats: ${resolvedSeats.map((s) => `${s.role} (${s.expert}/${s.runtime})`).join(', ')}.${goal ? ` Goal: ${goal}` : ''}`,
+    });
+    if (isRePrepare && fs.existsSync(logPath)) {
+      fs.appendFileSync(logPath, logEntry, 'utf8');
+    } else {
+      const initialLog = `# Squad Log — ${squadName}\n\n> Append-only bulletin board. Add dated one-liners at the bottom; never rewrite past lines.\n\n${logEntry}`;
+      fs.writeFileSync(logPath, initialLog, 'utf8');
+    }
     writeJsonAtomic(manifestPath, squad);
 
     return { dryRun: false, squad, spawnSpecs };
@@ -384,9 +427,14 @@ export function bindSeats({ cwd = process.cwd(), squadName, bindings }) {
     const { squad, manifestPath } = loadSquadFile(cwd, squadName);
     const now = new Date().toISOString();
     const bound = [];
+    const seenRoles = new Set();
 
     for (const item of bindings) {
       const role = validateSlug(item.role, 'role');
+      if (seenRoles.has(role)) {
+        throw new Error(`Duplicate role "${role}" in bind call. Specify each role at most once.`);
+      }
+      seenRoles.add(role);
       const peerId = validateUuid(item.peerId, 'peer-id');
       const seat = squad.seats.find((s) => s.role === role);
       if (!seat) {
@@ -534,7 +582,9 @@ export function parkSquad({ cwd = process.cwd(), squadName, note = '' }) {
 
     const alreadyParked = newlyParked.length === 0 && parkedSeats.length > 0;
     squad.status = computeSquadStatus(squad.seats);
-    squad.parkedAt = now;
+    if (squad.status === 'parked') {
+      squad.parkedAt = now;
+    }
     squad.updatedAt = now;
     writeJsonAtomic(manifestPath, squad);
     updateCharterFile(squad);
@@ -597,6 +647,13 @@ export function regroupSquad({ cwd = process.cwd(), squadName, focus = '' }) {
           cwd: seat.cwd,
           ...(seat.model ? { model: seat.model } : {}),
           briefPath: seat.briefPath,
+          kickoffText: renderKickoffMessage({
+            squadName,
+            seat,
+            charterPath: squad.charter,
+            logPath: squad.log,
+            artifactsDir: squad.artifactsDir,
+          }),
         });
       }
     }
@@ -733,9 +790,13 @@ export function retireSeat({ cwd = process.cwd(), squadName, role, reason = '' }
       throw new Error(`Role "${role}" not found in squad "${squadName}".`);
     }
 
-    const stopTarget = seat.peerId
-      ? { role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime }
-      : null;
+    const reusedByActiveSeat =
+      seat.peerId &&
+      squad.seats.some((s) => s.role !== role && s.state !== 'retired' && s.peerId === seat.peerId);
+    const stopTarget =
+      seat.peerId && !reusedByActiveSeat
+        ? { role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime }
+        : null;
 
     if (seat.state === 'retired') {
       return { squad, seat, stopTarget, alreadyRetired: true };

@@ -15,8 +15,8 @@ Use `pi-squads` if it is on `$PATH`. Otherwise, try these bundled paths relative
 Always pass `--cwd "<target-workspace>"` if the shell working directory differs from the user's project folder. Run `pi-squads` mutations one at a time (or use batch `bind`).
 
 ## Prerequisites & Core Rules
-1. **MCP Server:** `pi-comms` MCP tools live under `ServerName: "pi-comms_pi-comms"` (`call_mcp_tool`) and require `pi-comms >= 0.5.0` for `comms_pi`.
-2. **Ensure live broker connection:** Call `comms_status`. If `enabled: true` and `hasLiveCreds: false`, run its `bootstrapCommand` via `run_command` and re-check `comms_status` to confirm `connected: true`. If `enabled: false`, ask the user to run `/pi-comms:comms-connect`.
+1. **MCP Server & tool preflight:** Before calling `prepare`, verify `comms_pi`, `comms_peers`, `comms_message`, `comms_ask`, and `comms_status` are available under `ServerName: "pi-comms_pi-comms"` (`pi-comms >= 0.5.0`).
+2. **Ensure live broker connection:** Call `comms_status`. If `enabled: false`, ask the user to run `/pi-comms:comms-connect`. If `enabled: true` and `hasLiveCreds: false`, run its `bootstrapCommand` via `run_command`. Always re-check `comms_status` and confirm `connected: true` before spawning (do not proceed if `connected: false`).
 3. **Never spawn peers out-of-band.** Use `pi-squads ... --json` only for files and manifests; use `comms_pi` to spawn/wake/stop and `comms_message` / `comms_ask` to brief experts.
 4. **v0.5.0 runtime scope:** Antigravity's `comms_pi` spawns Pi (`pi`) peers only. Pass `--runtime pi` on `prepare` and `add` when leading from Antigravity (if the user wants `agy` peers, lead from Pi or wait for `pi-comms` v0.6.0).
 5. **Never silently adopt an unexpected `already_online` peer.** Pause and confirm with the user before binding or re-spawning with `fresh: true`.
@@ -59,14 +59,14 @@ Always pass `--cwd "<target-workspace>"` if the shell working directory differs 
 ### 4. Regroup (days later)
 1. Run `pi-squads regroup <squad> [--focus "<today's focus>"] --cwd "<workspace>" --json`.
 2. Check each seat's `runtime` before waking. Wake each `pi` seat in `seatsToWake` via `comms_pi({ "action": "wake", "target": "<peerId>" })`.
-   - If `wake` fails with `TRANSCRIPT_NOT_FOUND` and the user approves replacing the seat, call `comms_pi({ "action": "spawn", "name": "<seat.peerName>", "cwd": "<seat.cwd>", "fresh": true })` and run `pi-squads bind <squad> <role>=<newUuid>`.
+   - If `wake` fails with `TRANSCRIPT_NOT_FOUND` and the user approves replacing the seat, call `comms_pi({ "action": "spawn", "name": "<seat.peerName>", "cwd": "<seat.cwd>", "fresh": true })` (include `"model": "<seat.model>"` only when `seat.model` is present) and run `pi-squads bind <squad> <role>=<newUuid>`.
    - If you are in a **new** Antigravity session (not the original one that spawned the squad), check approval via `comms_peers` before messaging.
 3. Confirm live peer IDs match saved seats, then send each seat its `reminderText` via `comms_message`:
    ```json
    { "to": "<peerId>", "subject": "Squad <squad> regroup", "text": "<reminderText>" }
    ```
-4. If `pendingSeats` is non-empty, ask the user whether to spawn and bind them too.
+4. If `pendingSeats` is non-empty, ask the user whether to spawn, `bind`, and brief them via `comms_message` using each seat's `kickoffText`.
 
 ### 5. Add or retire a seat
 - **Add:** `pi-squads add <squad> <expert> [--role <alias>] --runtime pi --cwd "<workspace>" --json` → `comms_pi` spawn → `bind` → `comms_message` with `subject` and `kickoffText`.
-- **Retire:** `pi-squads retire <squad> --role <role> [--reason "<why>"] --cwd "<workspace>" --json` → if `stopTarget` is non-null, call `comms_pi({ "action": "stop", "target": "<stopTarget.peerId>" })`.
+- **Retire:** `pi-squads retire <squad> --role <role> [--reason "<why>"] --cwd "<workspace>" --json` → if `stopTarget` is non-null and `stopTarget.runtime === "pi"`, call `comms_pi({ "action": "stop", "target": "<stopTarget.peerId>" })` (if `stopTarget.runtime === "agy"`, tell the user to stop it from a Pi boss).

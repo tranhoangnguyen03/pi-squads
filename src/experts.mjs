@@ -105,9 +105,25 @@ export function listExperts(cwd = process.cwd()) {
 
 export function resolveExpert(cwd, id) {
   validateSlug(id, 'expert id');
-  const all = listExperts(cwd);
-  const matched = all.find((e) => e.id === id);
-  if (matched) return matched;
-  const available = all.map((e) => e.id).join(', ');
+  for (const { source, dir } of getExpertSearchDirs(cwd)) {
+    if (!fs.existsSync(dir)) continue;
+    const directPath = path.join(dir, `${id}.md`);
+    if (fs.existsSync(directPath)) {
+      const loaded = loadExpertFile(directPath, source);
+      if (loaded.id === id) return loaded;
+    }
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (fullPath === directPath) continue;
+      try {
+        const loaded = loadExpertFile(fullPath, source);
+        if (loaded.id === id) return loaded;
+      } catch {
+        // Ignore unrelated invalid files while searching for another expert id
+      }
+    }
+  }
+  const available = listExperts(cwd).map((e) => e.id).join(', ');
   throw new Error(`Unknown expert "${id}". Available experts: ${available || '(none)'}`);
 }

@@ -66,14 +66,14 @@ Always pass `--cwd "<target-workspace>"` if your shell's working directory diffe
    ```js
    comms_agy({ action: "wake", target: "<peerId>" })
    ```
-   - If wake fails and the user approves replacing the seat, spawn with `comms_agy({ action: "spawn", name: seat.peerName, cwd: seat.cwd, fresh: true })` and run `pi-squads bind <squad> <role>=<newUuid>`.
+   - If wake fails and the user approves replacing the seat, spawn with `comms_agy({ action: "spawn", name: seat.peerName, cwd: seat.cwd, fresh: true /*, model: seat.model when present */ })` and run `pi-squads bind <squad> <role>=<newUuid>`.
    - If you are in a **new** Main session (not the original one that spawned the squad), verify approval via `comms_peers` before messaging.
 3. Send each woken seat its `reminderText` with a `subject`:
    ```js
    comms_message({ to: "<peerId>", subject: "Squad <squad> regroup", text: "<reminderText>" })
    ```
-4. If `pendingSeats` is non-empty, ask the user whether to spawn and bind them too.
+4. If `pendingSeats` is non-empty, ask the user whether to spawn, `bind`, and brief them via `comms_message` using each seat's `kickoffText`.
 
 ### 5. Add or retire a seat
 - **Add:** `pi-squads add <squad> <expert> [--role <alias>] --runtime agy --cwd "<workspace>" --json` → `comms_agy({ action: "spawn", ... })` → `bind` → `comms_message` with `subject` and `kickoffText`.
-- **Retire:** `pi-squads retire <squad> --role <role> [--reason "<why>"] --cwd "<workspace>" --json` → if `stopTarget` is non-null, call `comms_agy({ action: "stop", target: stopTarget.peerId })`.
+- **Retire:** `pi-squads retire <squad> --role <role> [--reason "<why>"] --cwd "<workspace>" --json` → if `stopTarget` is non-null and `stopTarget.runtime === "agy"`, call `comms_agy({ action: "stop", target: stopTarget.peerId })` (if `stopTarget.runtime === "pi"`, tell the user to stop it from an Antigravity boss).

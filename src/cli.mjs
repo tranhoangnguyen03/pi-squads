@@ -136,18 +136,33 @@ function parseArgs(argv) {
   return { positionals, flags };
 }
 
+function canonicalizeForOverlap(targetPath) {
+  const abs = path.resolve(targetPath);
+  const tail = [];
+  let cursor = abs;
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  const realBase = fs.existsSync(cursor) ? canonicalizeWorkspace(cursor) : cursor;
+  return tail.length ? path.join(realBase, ...tail) : realBase;
+}
+
+function isRelativeInside(rel) {
+  if (!rel) return true;
+  if (path.isAbsolute(rel)) return false;
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`);
+}
+
 function pathsOverlap(a, b) {
-  const ca = canonicalizeWorkspace(a);
-  const cb = canonicalizeWorkspace(b);
+  const ca = canonicalizeForOverlap(a);
+  const cb = canonicalizeForOverlap(b);
   const na = process.platform === 'win32' ? ca.toLowerCase() : ca;
   const nb = process.platform === 'win32' ? cb.toLowerCase() : cb;
   if (na === nb) return true;
-  const relAB = path.relative(na, nb);
-  const relBA = path.relative(nb, na);
-  return (
-    (relAB && !relAB.startsWith('..') && !path.isAbsolute(relAB)) ||
-    (relBA && !relBA.startsWith('..') && !path.isAbsolute(relBA))
-  );
+  return isRelativeInside(path.relative(na, nb)) || isRelativeInside(path.relative(nb, na));
 }
 
 function isOwnedPiSquadsPluginDir(dirPath) {
@@ -353,10 +368,14 @@ export async function runCli(
       const [squadName] = rest;
       if (!squadName) throw new Error('Usage: pi-squads park <squad> [--note <text>]');
       const result = parkSquad({ cwd, squadName, note: flags.note || '' });
+      const header =
+        result.squad.status !== 'parked'
+          ? `Squad "${result.squad.name}" has no bound seats to park (status: ${result.squad.status}).`
+          : result.alreadyParked
+            ? `Squad "${result.squad.name}" is already parked (${result.seatsToStop.length} bound seat(s) listed for stop verification).`
+            : `Marked squad "${result.squad.name}" as parked.`;
       const lines = [
-        result.alreadyParked
-          ? `Squad "${result.squad.name}" is already parked (${result.seatsToStop.length} bound seat(s) listed for stop verification).`
-          : `Marked squad "${result.squad.name}" as parked.`,
+        header,
         ...result.seatsToStop.map((s) => `- stop ${s.peerName} (${s.runtime}, id=${s.peerId})`),
       ];
       writeOut(io, jsonMode, result, lines.join('\n'));

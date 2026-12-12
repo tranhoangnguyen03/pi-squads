@@ -276,3 +276,59 @@ test('install-agy refuses unrelated non-empty dirs and overlapping targets, and 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Round 2 regressions: re-prepare preserves data, retired UUID reuse never stops active seat, ..copy overlap blocked, batch dup role rejected', async () => {
+  const { root, home, wsA } = makeTempEnv();
+  try {
+    // 1. Re-prepare preserves artifacts, log.md history, and CHARTER.md edits
+    const p1 = JSON.parse((await execCli(['prepare', 'keep', 'backend-engineer', `--cwd=${wsA}`, '--json'], home)).stdout);
+    fs.writeFileSync(path.join(p1.squad.artifactsDir, 'spec.md'), 'important spec', 'utf8');
+    fs.appendFileSync(p1.squad.charter, '\nCustom charter note\n', 'utf8');
+    await execCli(['log', 'keep', '--who=Main', '--text=Early note before re-prepare', `--cwd=${wsA}`, '--json'], home);
+
+    const p2 = JSON.parse((await execCli(['prepare', 'keep', 'backend-engineer', 'devops-engineer', '--runtime=pi', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(p2.ok, true);
+    assert.equal(fs.readFileSync(path.join(p2.squad.artifactsDir, 'spec.md'), 'utf8'), 'important spec');
+    assert.ok(fs.readFileSync(p2.squad.log, 'utf8').includes('Early note before re-prepare'));
+    assert.ok(fs.readFileSync(p2.squad.charter, 'utf8').includes('Custom charter note'));
+
+    // 2. Duplicate role in batch bind is rejected; duplicate peerId across active seats is rejected
+    const u1 = '11111111-1111-4111-8111-111111111111';
+    const u2 = '22222222-2222-4222-8222-222222222222';
+    const dupRole = await execCli(['bind', 'keep', `backend=${u1}`, `backend=${u2}`, `--cwd=${wsA}`, '--json'], home);
+    assert.equal(dupRole.code, 1);
+    assert.match(JSON.parse(dupRole.stdout).error.message, /Duplicate role "backend"/);
+
+    const dupPeer = await execCli(['bind', 'keep', `backend=${u1}`, `devops=${u1}`, `--cwd=${wsA}`, '--json'], home);
+    assert.equal(dupPeer.code, 1);
+    assert.match(JSON.parse(dupPeer.stdout).error.message, /already bound/);
+
+    // 3. Retired UUID reused by active seat B must NOT be returned as stopTarget when retrying retire on A
+    assert.equal((await execCli(['bind', 'keep', `backend=${u1}`, `--cwd=${wsA}`, '--json'], home)).code, 0);
+    assert.equal((await execCli(['retire', 'keep', '--role=backend', `--cwd=${wsA}`, '--json'], home)).code, 0);
+    assert.equal((await execCli(['bind', 'keep', `devops=${u1}`, `--cwd=${wsA}`, '--json'], home)).code, 0);
+    const retryRetireA = JSON.parse((await execCli(['retire', 'keep', '--role=backend', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(retryRetireA.alreadyRetired, true);
+    assert.equal(retryRetireA.stopTarget, null);
+
+    // 4. pendingSeats on regroup includes kickoffText
+    await execCli(['add', 'keep', 'frontend-engineer', '--runtime=pi', `--cwd=${wsA}`, '--json'], home);
+    const reg = JSON.parse((await execCli(['regroup', 'keep', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(reg.pendingSeats.length, 1);
+    assert.ok(reg.pendingSeats[0].kickoffText.includes(p2.squad.charter));
+
+    // 5. Overlap detection catches "..copy" child dir inside running source
+    const childDotDot = await execCli(['install-agy', `--target=${path.join(path.resolve('.'), '..copy')}`, '--json'], home);
+    assert.equal(childDotDot.code, 1);
+    assert.match(JSON.parse(childDotDot.stdout).error.message, /overlaps the running pi-squads source/);
+
+    // 6. Unrelated invalid file in global dir does not block valid workspace override
+    const globalExperts = path.join(home, 'experts');
+    fs.mkdirSync(globalExperts, { recursive: true });
+    fs.writeFileSync(path.join(globalExperts, 'broken.md'), '---\nid: broken\nruntime: invalid-rt\n---\nBad.\n', 'utf8');
+    const resolved = resolveExpert(wsA, 'backend-engineer');
+    assert.equal(resolved.id, 'backend-engineer');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
