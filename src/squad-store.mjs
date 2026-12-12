@@ -51,108 +51,115 @@ function readLockOwner(lockPath) {
   }
 }
 
-function tryReclaimStaleLock(lockPath, expectedToken) {
-  const reclaimPath = `${lockPath}.reclaim`;
-  const reclaimToken = `${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
-  let rfd = null;
-  try {
-    rfd = fs.openSync(reclaimPath, 'wx');
-    fs.writeFileSync(rfd, `${JSON.stringify({ pid: process.pid, token: reclaimToken })}\n`, 'utf8');
-  } catch (err) {
-    if (err?.code === 'EEXIST') {
-      try {
-        const rstat = fs.statSync(reclaimPath);
-        const owner = readLockOwner(reclaimPath);
-        const ownerDead = owner?.pid ? !isPidAlive(owner.pid) : Date.now() - rstat.mtimeMs > LOCK_STALE_MS;
-        if (ownerDead && Date.now() - rstat.mtimeMs > 100) {
-          fs.rmSync(reclaimPath, { force: true });
-        }
-      } catch {
-        // ignore
-      }
-      return false;
-    }
-    throw err;
+function parseLockEpoch(fileName) {
+  const match = /^lock\.(\d+)$/.exec(fileName);
+  return match ? Number(match[1]) : null;
+}
+
+function listLockEpochs(lockDir) {
+  if (!fs.existsSync(lockDir)) return [];
+  const epochs = [];
+  for (const entry of fs.readdirSync(lockDir)) {
+    const epoch = parseLockEpoch(entry);
+    if (epoch !== null) epochs.push(epoch);
   }
-  try {
-    const current = readLockOwner(lockPath);
-    if (!current) {
-      const stat = fs.statSync(lockPath);
-      if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-        fs.rmSync(lockPath, { force: true });
-        return true;
-      }
-      return false;
-    }
-    if (expectedToken && current.token !== expectedToken) return false;
-    if (current.pid && isPidAlive(current.pid)) return false;
-    fs.rmSync(lockPath, { force: true });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    try {
-      fs.closeSync(rfd);
-    } catch {
-      // ignore
-    }
-    try {
-      const currentReclaim = readLockOwner(reclaimPath);
-      if (currentReclaim?.token === reclaimToken) {
-        fs.rmSync(reclaimPath, { force: true });
-      }
-    } catch {
-      // ignore
-    }
-  }
+  return epochs.sort((a, b) => a - b);
 }
 
 function withSquadLock(squadDir, fn) {
-  const parentDir = path.dirname(squadDir);
-  fs.mkdirSync(parentDir, { recursive: true });
-  const lockPath = `${squadDir}.lock`;
+  const lockDir = path.join(path.dirname(squadDir), '.locks', path.basename(squadDir));
+  fs.mkdirSync(lockDir, { recursive: true });
   const token = `${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
-  const payload = JSON.stringify({ pid: process.pid, token });
   const deadline = Date.now() + LOCK_WAIT_MS;
-  let fd = null;
+  let myEpoch = null;
+  let myLockPath = null;
 
-  while (fd === null) {
-    try {
-      fd = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(fd, `${payload}\n`, 'utf8');
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
+  while (myEpoch === null) {
+    const epochs = listLockEpochs(lockDir);
+    const maxEpoch = epochs.length > 0 ? epochs[epochs.length - 1] : 0;
+
+    let canAdvance = maxEpoch === 0;
+    if (maxEpoch > 0) {
+      const currentPath = path.join(lockDir, `lock.${maxEpoch}`);
+      const owner = readLockOwner(currentPath);
+      if (owner?.state === 'released') {
+        canAdvance = true;
+      } else if (owner?.state === 'held' && owner.pid) {
+        canAdvance = !isPidAlive(owner.pid);
+      } else {
+        try {
+          const stat = fs.statSync(currentPath);
+          canAdvance = Date.now() - stat.mtimeMs > LOCK_STALE_MS;
+        } catch {
+          canAdvance = true;
+        }
+      }
+    }
+
+    if (canAdvance) {
+      const nextEpoch = maxEpoch + 1;
+      const candidatePath = path.join(lockDir, `lock.${nextEpoch}`);
+      let fd = null;
       try {
-        const stat = fs.statSync(lockPath);
-        const owner = readLockOwner(lockPath);
-        const ownerDead = owner?.pid ? !isPidAlive(owner.pid) : Date.now() - stat.mtimeMs > LOCK_STALE_MS;
-        if (ownerDead && Date.now() - stat.mtimeMs > 100) {
-          if (tryReclaimStaleLock(lockPath, owner?.token)) {
-            continue;
+        fd = fs.openSync(candidatePath, 'wx');
+        fs.writeFileSync(
+          fd,
+          `${JSON.stringify({ state: 'held', epoch: nextEpoch, pid: process.pid, token })}\n`,
+          'utf8'
+        );
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+      } finally {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // ignore
           }
         }
-      } catch {
-        continue;
       }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for squad lock (${lockPath}). Retry the command.`);
+
+      if (fd !== null) {
+        const afterEpochs = listLockEpochs(lockDir);
+        const afterMax = afterEpochs.length > 0 ? afterEpochs[afterEpochs.length - 1] : nextEpoch;
+        if (afterMax === nextEpoch) {
+          myEpoch = nextEpoch;
+          myLockPath = candidatePath;
+          // Prune strictly older epochs; never touch current or newer epochs
+          for (const oldEpoch of afterEpochs) {
+            if (oldEpoch < nextEpoch) {
+              try {
+                fs.rmSync(path.join(lockDir, `lock.${oldEpoch}`), { force: true });
+              } catch {
+                // ignore
+              }
+            }
+          }
+          break;
+        }
+        // A higher epoch already won while we were advancing; drop only our superseded file and retry
+        try {
+          fs.rmSync(candidatePath, { force: true });
+        } catch {
+          // ignore
+        }
       }
-      sleepSync(15);
     }
+
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for squad lock (${lockDir}). Retry the command.`);
+    }
+    sleepSync(15);
   }
 
   try {
     return fn();
   } finally {
+    // Release by transitioning our epoch file to "released" (epoch never moves backward)
     try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore
-    }
-    try {
-      const current = readLockOwner(lockPath);
+      const current = readLockOwner(myLockPath);
       if (current?.token === token) {
-        fs.rmSync(lockPath, { force: true });
+        writeJsonAtomic(myLockPath, { state: 'released', epoch: myEpoch, releasedAt: new Date().toISOString() });
       }
     } catch {
       // ignore

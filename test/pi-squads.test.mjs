@@ -340,18 +340,18 @@ test('Round 2 regressions: re-prepare preserves data, retired UUID reuse never s
     assert.equal(crossRetry.alreadyRetired, true);
     assert.equal(crossRetry.stopTarget, null);
 
-    // 8. Competing stale-lock reclaimers (including an orphaned dead-PID .reclaim mutex) serialize cleanly
+    // 8. Competing stale-lock reclaimers advance monotonic epochs without unlinking a live lock
     const env = { ...process.env, PI_SQUADS_HOME: home };
     const stalePrep = JSON.parse(
       (await execFileAsync(process.execPath, [BIN_PATH, 'prepare', 'stale-race', 'backend-engineer', 'devops-engineer', `--cwd=${wsA}`, '--json'], { env })).stdout
     );
-    const lockPath = `${stalePrep.squad.squadDir}.lock`;
-    const reclaimPath = `${lockPath}.reclaim`;
-    const past = new Date(Date.now() - 20_000);
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: 'dead-token' }) + '\n', 'utf8');
-    fs.writeFileSync(reclaimPath, JSON.stringify({ pid: 999998, token: 'dead-reclaim-token' }) + '\n', 'utf8');
-    fs.utimesSync(lockPath, past, past);
-    fs.utimesSync(reclaimPath, past, past);
+    const lockDir = path.join(path.dirname(stalePrep.squad.squadDir), '.locks', 'stale-race');
+    fs.mkdirSync(lockDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(lockDir, 'lock.50'),
+      JSON.stringify({ state: 'held', epoch: 50, pid: 999999, token: 'dead-token' }) + '\n',
+      'utf8'
+    );
     const s1 = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     const s2 = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
     await Promise.all([
@@ -363,23 +363,25 @@ test('Round 2 regressions: re-prepare preserves data, retired UUID reuse never s
     );
     assert.equal(staleStatus.squad.seats.find((s) => s.role === 'backend').peerId, s1);
     assert.equal(staleStatus.squad.seats.find((s) => s.role === 'devops').peerId, s2);
-    assert.equal(fs.existsSync(reclaimPath), false);
+    assert.equal(fs.existsSync(path.join(lockDir, 'lock.50')), false);
 
-    // 9. An aged .reclaim owned by a LIVE pid is never evicted
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: 'dead-token-2' }) + '\n', 'utf8');
-    fs.writeFileSync(reclaimPath, JSON.stringify({ pid: process.pid, token: 'live-reclaim-token' }) + '\n', 'utf8');
-    fs.utimesSync(lockPath, past, past);
-    fs.utimesSync(reclaimPath, past, past);
-    // Use a short-lived child process; it must time out instead of deleting our live .reclaim
+    // 9. An aged lock held by a LIVE pid is never evicted or advanced past
+    const liveEpochPath = path.join(lockDir, 'lock.99');
+    const past = new Date(Date.now() - 20_000);
+    fs.writeFileSync(
+      liveEpochPath,
+      JSON.stringify({ state: 'held', epoch: 99, pid: process.pid, token: 'live-epoch-token' }) + '\n',
+      'utf8'
+    );
+    fs.utimesSync(liveEpochPath, past, past);
     const blocked = await execFileAsync(
       process.execPath,
       [BIN_PATH, 'log', 'stale-race', '--who=Main', '--text=should-wait', `--cwd=${wsA}`, '--json'],
       { env }
     ).catch((err) => err);
-    assert.ok(blocked.code === 1, 'contender must not evict a live-PID .reclaim mutex');
-    assert.equal(JSON.parse(fs.readFileSync(reclaimPath, 'utf8')).token, 'live-reclaim-token');
-    fs.rmSync(reclaimPath, { force: true });
-    fs.rmSync(lockPath, { force: true });
+    assert.ok(blocked.code === 1, 'contender must not advance past a live-PID lock epoch');
+    assert.equal(JSON.parse(fs.readFileSync(liveEpochPath, 'utf8')).token, 'live-epoch-token');
+    fs.rmSync(liveEpochPath, { force: true });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
