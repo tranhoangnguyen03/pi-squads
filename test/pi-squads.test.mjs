@@ -328,6 +328,38 @@ test('Round 2 regressions: re-prepare preserves data, retired UUID reuse never s
     fs.writeFileSync(path.join(globalExperts, 'broken.md'), '---\nid: broken\nruntime: invalid-rt\n---\nBad.\n', 'utf8');
     const resolved = resolveExpert(wsA, 'backend-engineer');
     assert.equal(resolved.id, 'backend-engineer');
+
+    // 7. Cross-squad retired UUID reuse never returns active peer in Squad B as stopTarget in Squad A
+    const uCross = '99999999-9999-4999-8999-999999999999';
+    await execCli(['prepare', 'squad-a', 'backend-engineer', `--cwd=${wsA}`, '--json'], home);
+    await execCli(['prepare', 'squad-b', 'backend-engineer', `--cwd=${wsA}`, '--json'], home);
+    await execCli(['bind', 'squad-a', `backend=${uCross}`, `--cwd=${wsA}`, '--json'], home);
+    await execCli(['retire', 'squad-a', '--role=backend', `--cwd=${wsA}`, '--json'], home);
+    await execCli(['bind', 'squad-b', `backend=${uCross}`, `--cwd=${wsA}`, '--json'], home);
+    const crossRetry = JSON.parse((await execCli(['retire', 'squad-a', '--role=backend', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(crossRetry.alreadyRetired, true);
+    assert.equal(crossRetry.stopTarget, null);
+
+    // 8. Competing stale-lock reclaimers serialize cleanly without deleting a live lock
+    const env = { ...process.env, PI_SQUADS_HOME: home };
+    const stalePrep = JSON.parse(
+      (await execFileAsync(process.execPath, [BIN_PATH, 'prepare', 'stale-race', 'backend-engineer', 'devops-engineer', `--cwd=${wsA}`, '--json'], { env })).stdout
+    );
+    const lockPath = `${stalePrep.squad.squadDir}.lock`;
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: 'dead-token' }) + '\n', 'utf8');
+    const past = new Date(Date.now() - 5000);
+    fs.utimesSync(lockPath, past, past);
+    const s1 = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const s2 = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    await Promise.all([
+      execFileAsync(process.execPath, [BIN_PATH, 'bind', 'stale-race', `backend=${s1}`, `--cwd=${wsA}`, '--json'], { env }),
+      execFileAsync(process.execPath, [BIN_PATH, 'bind', 'stale-race', `devops=${s2}`, `--cwd=${wsA}`, '--json'], { env }),
+    ]);
+    const staleStatus = JSON.parse(
+      (await execFileAsync(process.execPath, [BIN_PATH, 'status', 'stale-race', `--cwd=${wsA}`, '--json'], { env })).stdout
+    );
+    assert.equal(staleStatus.squad.seats.find((s) => s.role === 'backend').peerId, s1);
+    assert.equal(staleStatus.squad.seats.find((s) => s.role === 'devops').peerId, s2);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

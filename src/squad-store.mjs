@@ -51,6 +51,55 @@ function readLockOwner(lockPath) {
   }
 }
 
+function tryReclaimStaleLock(lockPath, expectedToken) {
+  const reclaimPath = `${lockPath}.reclaim`;
+  let rfd = null;
+  try {
+    rfd = fs.openSync(reclaimPath, 'wx');
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      try {
+        const rstat = fs.statSync(reclaimPath);
+        if (Date.now() - rstat.mtimeMs > LOCK_STALE_MS) {
+          fs.rmSync(reclaimPath, { force: true });
+        }
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+    throw err;
+  }
+  try {
+    const current = readLockOwner(lockPath);
+    if (!current) {
+      const stat = fs.statSync(lockPath);
+      if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+        fs.rmSync(lockPath, { force: true });
+        return true;
+      }
+      return false;
+    }
+    if (expectedToken && current.token !== expectedToken) return false;
+    if (current.pid && isPidAlive(current.pid)) return false;
+    fs.rmSync(lockPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      fs.closeSync(rfd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.rmSync(reclaimPath, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function withSquadLock(squadDir, fn) {
   const parentDir = path.dirname(squadDir);
   fs.mkdirSync(parentDir, { recursive: true });
@@ -71,8 +120,9 @@ function withSquadLock(squadDir, fn) {
         const owner = readLockOwner(lockPath);
         const ownerDead = owner?.pid ? !isPidAlive(owner.pid) : Date.now() - stat.mtimeMs > LOCK_STALE_MS;
         if (ownerDead && Date.now() - stat.mtimeMs > 100) {
-          fs.rmSync(lockPath, { force: true });
-          continue;
+          if (tryReclaimStaleLock(lockPath, owner?.token)) {
+            continue;
+          }
         }
       } catch {
         continue;
@@ -780,6 +830,32 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
   });
 }
 
+function isPeerHeldByOtherLiveSeat(peerId, currentSquadDir, currentRole) {
+  const workspacesRoot = path.join(getSquadsHome(), 'workspaces');
+  if (!fs.existsSync(workspacesRoot)) return false;
+  for (const wsEntry of fs.readdirSync(workspacesRoot, { withFileTypes: true })) {
+    if (!wsEntry.isDirectory()) continue;
+    const squadsDir = path.join(workspacesRoot, wsEntry.name, 'squads');
+    if (!fs.existsSync(squadsDir)) continue;
+    for (const sqEntry of fs.readdirSync(squadsDir, { withFileTypes: true })) {
+      if (!sqEntry.isDirectory()) continue;
+      const candidateDir = path.join(squadsDir, sqEntry.name);
+      const manifestPath = squadJsonPath(candidateDir);
+      if (!fs.existsSync(manifestPath)) continue;
+      try {
+        const other = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        for (const s of other.seats || []) {
+          if (candidateDir === currentSquadDir && s.role === currentRole) continue;
+          if (s.state !== 'retired' && s.peerId === peerId) return true;
+        }
+      } catch {
+        // ignore unreadable manifests
+      }
+    }
+  }
+  return false;
+}
+
 export function retireSeat({ cwd = process.cwd(), squadName, role, reason = '' }) {
   validateSlug(role, 'role');
   const squadDir = getSquadDir(cwd, squadName);
@@ -790,11 +866,9 @@ export function retireSeat({ cwd = process.cwd(), squadName, role, reason = '' }
       throw new Error(`Role "${role}" not found in squad "${squadName}".`);
     }
 
-    const reusedByActiveSeat =
-      seat.peerId &&
-      squad.seats.some((s) => s.role !== role && s.state !== 'retired' && s.peerId === seat.peerId);
+    const reusedByLiveSeat = seat.peerId ? isPeerHeldByOtherLiveSeat(seat.peerId, squadDir, role) : false;
     const stopTarget =
-      seat.peerId && !reusedByActiveSeat
+      seat.peerId && !reusedByLiveSeat
         ? { role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime }
         : null;
 
