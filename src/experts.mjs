@@ -1,0 +1,116 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { getBundledCatalogDir, getSquadsHome, getWorkspaceDir, validateSlug } from './paths.mjs';
+
+export function parseFrontmatter(markdown) {
+  const normalized = markdown.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) {
+    return { data: {}, body: normalized.trim() };
+  }
+  const endIdx = normalized.indexOf('\n---\n', 4);
+  const endAlt = endIdx === -1 && normalized.endsWith('\n---') ? normalized.length - 4 : endIdx;
+  if (endAlt === -1) {
+    return { data: {}, body: normalized.trim() };
+  }
+
+  const rawMeta = normalized.slice(4, endAlt);
+  const body = normalized.slice(endAlt + 5).trim();
+  const data = {};
+  let currentListKey = null;
+
+  for (const rawLine of rawMeta.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    if (currentListKey && /^\s*-\s+/.test(rawLine)) {
+      const item = unquote(rawLine.replace(/^\s*-\s+/, '').trim());
+      data[currentListKey].push(item);
+      continue;
+    }
+
+    const colonIdx = rawLine.indexOf(':');
+    if (colonIdx === -1) continue;
+    const key = rawLine.slice(0, colonIdx).trim();
+    const rest = rawLine.slice(colonIdx + 1).trim();
+
+    if (rest === '') {
+      data[key] = [];
+      currentListKey = key;
+    } else if (rest === '[]') {
+      data[key] = [];
+      currentListKey = null;
+    } else {
+      data[key] = unquote(rest);
+      currentListKey = null;
+    }
+  }
+
+  return { data, body };
+}
+
+function unquote(value) {
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    return value.slice(1, -1);
+  }
+  return value;
+}
+
+function loadExpertFile(filePath, source) {
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const { data, body } = parseFrontmatter(raw);
+  const fallbackId = path.basename(filePath, '.md');
+  const id = String(data.id || fallbackId).trim();
+  const runtime = String(data.runtime || 'pi').trim().toLowerCase();
+  if (runtime !== 'pi' && runtime !== 'agy') {
+    throw new Error(`Expert "${id}" (${filePath}) has unsupported runtime "${runtime}". Expected "pi" or "agy".`);
+  }
+  return {
+    id,
+    title: String(data.title || id).trim(),
+    summary: String(data.summary || '').trim(),
+    runtime,
+    model: data.model ? String(data.model).trim() : undefined,
+    refs: Array.isArray(data.refs) ? data.refs.map(String) : [],
+    body,
+    source,
+    filePath,
+  };
+}
+
+function getExpertSearchDirs(cwd) {
+  return [
+    { source: 'workspace', dir: path.join(getWorkspaceDir(cwd), 'experts') },
+    { source: 'global', dir: path.join(getSquadsHome(), 'experts') },
+    { source: 'bundled', dir: path.join(getBundledCatalogDir(), 'experts') },
+  ];
+}
+
+export function listExperts(cwd = process.cwd()) {
+  const seen = new Map();
+  for (const { source, dir } of getExpertSearchDirs(cwd)) {
+    if (!fs.existsSync(dir)) continue;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+      const expert = loadExpertFile(path.join(dir, entry.name), source);
+      if (!seen.has(expert.id)) {
+        seen.set(expert.id, expert);
+      }
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function resolveExpert(cwd, id) {
+  validateSlug(id, 'expert id');
+  for (const { source, dir } of getExpertSearchDirs(cwd)) {
+    const candidate = path.join(dir, `${id}.md`);
+    if (fs.existsSync(candidate)) {
+      return loadExpertFile(candidate, source);
+    }
+  }
+  const available = listExperts(cwd).map((e) => e.id).join(', ');
+  throw new Error(`Unknown expert "${id}". Available experts: ${available || '(none)'}`);
+}

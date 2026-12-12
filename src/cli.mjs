@@ -1,0 +1,289 @@
+import { listExperts } from './experts.mjs';
+import { listFormations } from './formations.mjs';
+import { canonicalizeWorkspace, getSquadsHome } from './paths.mjs';
+import {
+  addSeat,
+  appendSquadLog,
+  bindSeat,
+  getSquadStatus,
+  listSquads,
+  parkSquad,
+  prepareSquad,
+  regroupSquad,
+  retireSeat,
+} from './squad-store.mjs';
+
+const HELP_TEXT = `pi-squads — Assemble, park, and regroup teams of AI experts on top of pi-comms
+
+Usage:
+  pi-squads experts [--cwd <dir>] [--json]
+  pi-squads formations [--cwd <dir>] [--json]
+  pi-squads list [--cwd <dir>] [--all] [--json]
+  pi-squads prepare <squad> [role:expert | expert ...] [--formation <name>] [--goal <text>]
+                    [--runtime <role=pi|agy>] [--model <role=id>] [--cwd <dir>] [--json]
+  pi-squads bind <squad> --role <role> --peer-id <uuid> [--kickoff-msg-id <id>] [--cwd <dir>] [--json]
+  pi-squads status <squad> [--cwd <dir>] [--json]
+  pi-squads park <squad> [--note <text>] [--cwd <dir>] [--json]
+  pi-squads regroup <squad> [--focus <text>] [--cwd <dir>] [--json]
+  pi-squads add <squad> <expert> [--role <alias>] [--runtime <pi|agy>] [--model <id>] [--cwd <dir>] [--json]
+  pi-squads retire <squad> --role <role> [--reason <text>] [--cwd <dir>] [--json]
+  pi-squads log <squad> --who <name> --text <entry> [--cwd <dir>] [--json]
+
+Storage:
+  Private global home defaults to ~/.pi-squads (override via PI_SQUADS_HOME).
+  Working folders (Git repos, SharePoint mirrors) are never modified by squad state.
+`;
+
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = {
+    runtimeMap: {},
+    modelMap: {},
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      flags.help = true;
+    } else if (arg === '--json') {
+      flags.json = true;
+    } else if (arg === '--all') {
+      flags.all = true;
+    } else if (
+      arg === '--cwd' ||
+      arg === '--formation' ||
+      arg === '--goal' ||
+      arg === '--role' ||
+      arg === '--peer-id' ||
+      arg === '--kickoff-msg-id' ||
+      arg === '--note' ||
+      arg === '--focus' ||
+      arg === '--reason' ||
+      arg === '--who' ||
+      arg === '--text'
+    ) {
+      const value = argv[i + 1];
+      if (value === undefined) throw new Error(`Missing value for ${arg}`);
+      i += 1;
+      const key = arg.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      flags[key] = value;
+    } else if (arg === '--runtime') {
+      const value = argv[i + 1];
+      if (value === undefined) throw new Error('Missing value for --runtime');
+      i += 1;
+      if (value.includes('=')) {
+        const [k, v] = value.split('=');
+        flags.runtimeMap[k.trim()] = v.trim();
+      } else {
+        flags.runtime = value.trim();
+        flags.runtimeMap['*'] = value.trim();
+      }
+    } else if (arg === '--model') {
+      const value = argv[i + 1];
+      if (value === undefined) throw new Error('Missing value for --model');
+      i += 1;
+      if (value.includes('=')) {
+        const [k, v] = value.split('=');
+        flags.modelMap[k.trim()] = v.trim();
+      } else {
+        flags.model = value.trim();
+        flags.modelMap['*'] = value.trim();
+      }
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown flag: ${arg}`);
+    } else {
+      positionals.push(arg);
+    }
+  }
+
+  return { positionals, flags };
+}
+
+function writeOut(io, jsonMode, payload, humanText) {
+  if (jsonMode) {
+    io.stdout(`${JSON.stringify({ ok: true, ...payload }, null, 2)}\n`);
+  } else {
+    io.stdout(`${humanText.trimEnd()}\n`);
+  }
+}
+
+export async function runCli(
+  argv,
+  io = {
+    stdout: (s) => process.stdout.write(s),
+    stderr: (s) => process.stderr.write(s),
+  }
+) {
+  let jsonMode = argv.includes('--json');
+  try {
+    const { positionals, flags } = parseArgs(argv);
+    jsonMode = Boolean(flags.json);
+
+    if (flags.help || positionals.length === 0) {
+      io.stdout(HELP_TEXT);
+      return 0;
+    }
+
+    const [cmd, ...rest] = positionals;
+    const cwd = flags.cwd ? canonicalizeWorkspace(flags.cwd) : canonicalizeWorkspace(process.cwd());
+
+    if (cmd === 'experts') {
+      const experts = listExperts(cwd).map(({ body, ...meta }) => meta);
+      const lines = experts.map(
+        (e) => `- ${e.id} [${e.runtime}] (${e.source}): ${e.title}${e.summary ? ` — ${e.summary}` : ''}`
+      );
+      writeOut(io, jsonMode, { home: getSquadsHome(), workspace: cwd, experts }, lines.join('\n') || '(no experts)');
+      return 0;
+    }
+
+    if (cmd === 'formations') {
+      const formations = listFormations(cwd);
+      const lines = formations.map(
+        (f) => `- ${f.name} (${f.source}): ${f.description} [${f.seats.map((s) => `${s.role}:${s.expert}`).join(', ')}]`
+      );
+      writeOut(io, jsonMode, { workspace: cwd, formations }, lines.join('\n') || '(no formations)');
+      return 0;
+    }
+
+    if (cmd === 'list') {
+      const squads = listSquads({ cwd, all: Boolean(flags.all) });
+      const lines = squads.map(
+        (s) => `- ${s.name} [${s.status}] (${s.activeSeats}/${s.totalSeats} active) — ${s.workspace}`
+      );
+      writeOut(io, jsonMode, { workspace: cwd, squads }, lines.join('\n') || '(no squads saved)');
+      return 0;
+    }
+
+    if (cmd === 'prepare') {
+      const [squadName, ...expertSpecs] = rest;
+      if (!squadName) throw new Error('Usage: pi-squads prepare <squad> [experts...] [--formation <name>]');
+      const result = prepareSquad({
+        cwd,
+        squadName,
+        expertSpecs,
+        formationName: flags.formation,
+        goal: flags.goal || '',
+        runtimeOverrides: flags.runtimeMap,
+        modelOverrides: flags.modelMap,
+      });
+      const lines = [
+        `Prepared squad "${result.squad.name}" in ${result.squad.squadDir}`,
+        `Charter: ${result.squad.charter}`,
+        ...result.spawnSpecs.map((s) => `- ${s.peerName} (${s.expert}, runtime=${s.runtime}) -> ${s.briefPath}`),
+      ];
+      writeOut(io, jsonMode, result, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'bind') {
+      const [squadName] = rest;
+      if (!squadName || !flags.role || !flags.peerId) {
+        throw new Error('Usage: pi-squads bind <squad> --role <role> --peer-id <uuid> [--kickoff-msg-id <id>]');
+      }
+      const result = bindSeat({
+        cwd,
+        squadName,
+        role: flags.role,
+        peerId: flags.peerId,
+        kickoffMessageId: flags.kickoffMsgId,
+      });
+      writeOut(
+        io,
+        jsonMode,
+        result,
+        `Bound ${result.seat.peerName} -> ${result.seat.peerId} (squad status: ${result.squad.status})`
+      );
+      return 0;
+    }
+
+    if (cmd === 'status') {
+      const [squadName] = rest;
+      if (!squadName) throw new Error('Usage: pi-squads status <squad>');
+      const result = getSquadStatus({ cwd, squadName });
+      const lines = [
+        `Squad "${result.squad.name}" [${result.squad.status}] (${result.squad.workspace})`,
+        `Charter: ${result.squad.charter}`,
+        ...result.squad.seats.map(
+          (s) => `- ${s.role} (${s.expert}/${s.runtime}) [${s.state}] peer=${s.peerName} id=${s.peerId || 'unbound'}`
+        ),
+      ];
+      writeOut(io, jsonMode, result, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'park') {
+      const [squadName] = rest;
+      if (!squadName) throw new Error('Usage: pi-squads park <squad> [--note <text>]');
+      const result = parkSquad({ cwd, squadName, note: flags.note || '' });
+      const lines = [
+        `Marked squad "${result.squad.name}" as parked.`,
+        ...result.seatsToStop.map((s) => `- stop ${s.peerName} (${s.runtime}, id=${s.peerId})`),
+      ];
+      writeOut(io, jsonMode, result, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'regroup') {
+      const [squadName] = rest;
+      if (!squadName) throw new Error('Usage: pi-squads regroup <squad> [--focus <text>]');
+      const result = regroupSquad({ cwd, squadName, focus: flags.focus || '' });
+      const lines = [
+        `Regrouping squad "${result.squad.name}" (${result.seatsToWake.length} seat(s)):`,
+        ...result.seatsToWake.map((s) => `- wake ${s.peerName} (${s.runtime}, id=${s.peerId})`),
+      ];
+      writeOut(io, jsonMode, result, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'add') {
+      const [squadName, expertId] = rest;
+      if (!squadName || !expertId) throw new Error('Usage: pi-squads add <squad> <expert> [--role <alias>]');
+      const result = addSeat({
+        cwd,
+        squadName,
+        expertId,
+        role: flags.role,
+        runtime: flags.runtime,
+        model: flags.model,
+      });
+      writeOut(
+        io,
+        jsonMode,
+        result,
+        `Added seat "${result.seat.role}" (${result.seat.peerName}, ${result.seat.runtime}) -> ${result.seat.briefPath}`
+      );
+      return 0;
+    }
+
+    if (cmd === 'retire') {
+      const [squadName] = rest;
+      if (!squadName || !flags.role) throw new Error('Usage: pi-squads retire <squad> --role <role> [--reason <text>]');
+      const result = retireSeat({ cwd, squadName, role: flags.role, reason: flags.reason || '' });
+      writeOut(
+        io,
+        jsonMode,
+        result,
+        `Retired seat "${result.seat.role}" (${result.seat.peerName})${result.stopTarget ? ` — stop id=${result.stopTarget.peerId}` : ''}`
+      );
+      return 0;
+    }
+
+    if (cmd === 'log') {
+      const [squadName] = rest;
+      if (!squadName || !flags.text) throw new Error('Usage: pi-squads log <squad> --who <name> --text <entry>');
+      const result = appendSquadLog({ cwd, squadName, who: flags.who || 'Main', text: flags.text });
+      writeOut(io, jsonMode, result, result.entry);
+      return 0;
+    }
+
+    throw new Error(`Unknown command "${cmd}". Run "pi-squads --help" for usage.`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (jsonMode) {
+      io.stdout(`${JSON.stringify({ ok: false, error: { code: 'CLI_ERROR', message } }, null, 2)}\n`);
+    } else {
+      io.stderr(`Error: ${message}\n`);
+    }
+    return 1;
+  }
+}

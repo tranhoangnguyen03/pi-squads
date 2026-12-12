@@ -1,0 +1,9 @@
+{
+  "name": "product-design",
+  "description": "Product design paired with frontend and backend implementation",
+  "seats": [
+    { "role": "designer", "expert": "product-designer", "runtime": "agy" },
+    { "role": "frontend", "expert": "frontend-engineer", "runtime": "pi" },
+    { "role": "backend", "expert": "backend-engineer", "runtime": "pi" }
+  ]
+}

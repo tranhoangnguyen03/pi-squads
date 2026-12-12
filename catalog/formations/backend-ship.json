@@ -1,0 +1,9 @@
+{
+  "name": "backend-ship",
+  "description": "Backend engineering, DevOps rollout safety, and independent security review",
+  "seats": [
+    { "role": "backend", "expert": "backend-engineer", "runtime": "pi" },
+    { "role": "devops", "expert": "devops-engineer", "runtime": "pi" },
+    { "role": "reviewer", "expert": "security-reviewer", "runtime": "agy" }
+  ]
+}

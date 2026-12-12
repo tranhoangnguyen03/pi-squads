@@ -1,0 +1,8 @@
+{
+  "name": "gtm-launch",
+  "description": "Product marketing paired with product design for launch messaging and assets",
+  "seats": [
+    { "role": "marketer", "expert": "product-marketer", "runtime": "agy" },
+    { "role": "designer", "expert": "product-designer", "runtime": "agy" }
+  ]
+}

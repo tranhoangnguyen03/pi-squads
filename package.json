@@ -1,0 +1,40 @@
+{
+  "name": "pi-squads",
+  "version": "0.1.0",
+  "description": "Assemble, park, and regroup teams of AI experts across Pi and Antigravity on top of pi-comms",
+  "type": "module",
+  "license": "MIT",
+  "author": "Tran Hoang Nguyen",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "pi-squads": "./bin/pi-squads.mjs"
+  },
+  "pi": {
+    "skills": [
+      "./skills"
+    ]
+  },
+  "files": [
+    "bin",
+    "src",
+    "catalog",
+    "skills",
+    "plugins/antigravity",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-squads",
+    "pi-comms",
+    "antigravity",
+    "agy",
+    "multi-agent"
+  ]
+}
