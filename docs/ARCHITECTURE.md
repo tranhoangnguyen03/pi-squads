@@ -132,14 +132,16 @@ To unlock full mixed-runtime squads (`Pi→Pi`, `AGY→AGY`, `Pi→AGY`, `AGY→
 └── workspaces/
     └── <folder-name>-<short-hash>/       # Auto-matched to canonical working folder (cwd)
         ├── experts/                      # Optional workspace-specific expert overrides
-        └── <squad-name>/
-            ├── squad.json                # Rehydration manifest (workspace cwd + exact peerId UUIDs)
-            ├── CHARTER.md                # ONLY Main writes; everyone reads (north star, decisions, links)
-            ├── log.md                    # Append-only dated bulletin board (never rewrite past lines)
-            ├── members/                  # Each expert writes ONLY to their own file (all can read)
-            │   ├── backend.md            # Rendered role contract + Backend's running notes
-            │   └── designer.md           # Rendered role contract + Designer's running notes
-            └── artifacts/                # Shared working deliverables (specs, audits, diagrams, plans)
+        ├── formations/                   # Optional workspace-specific formation presets
+        └── squads/
+            └── <squad-name>/
+                ├── squad.json            # Rehydration manifest (workspace cwd + exact peerId UUIDs)
+                ├── CHARTER.md            # ONLY Main writes; everyone reads (north star, decisions, links)
+                ├── log.md                # Append-only dated bulletin board (never rewrite past lines)
+                ├── members/              # Each expert writes ONLY to their own file (all can read)
+                │   ├── backend.md        # Rendered role contract + Backend's running notes
+                │   └── designer.md       # Rendered role contract + Designer's running notes
+                └── artifacts/            # Shared working deliverables (specs, audits, diagrams, plans)
 ```
 
 *Resolution order for an expert ID:* `~/.pi-squads/workspaces/<ws>/experts/<id>.md` → `~/.pi-squads/experts/<id>.md` → bundled starter catalog inside `pi-squads`. *(Optional `--local` workspace storage may be added later as an explicit opt-in, never the default.)*

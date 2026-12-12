@@ -108,9 +108,13 @@ export function resolveExpert(cwd, id) {
   for (const { source, dir } of getExpertSearchDirs(cwd)) {
     const candidate = path.join(dir, `${id}.md`);
     if (fs.existsSync(candidate)) {
-      return loadExpertFile(candidate, source);
+      const loaded = loadExpertFile(candidate, source);
+      if (loaded.id === id) return loaded;
     }
   }
-  const available = listExperts(cwd).map((e) => e.id).join(', ');
+  const all = listExperts(cwd);
+  const matched = all.find((e) => e.id === id);
+  if (matched) return matched;
+  const available = all.map((e) => e.id).join(', ');
   throw new Error(`Unknown expert "${id}". Available experts: ${available || '(none)'}`);
 }

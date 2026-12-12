@@ -50,9 +50,13 @@ export function resolveFormation(cwd, name) {
   for (const { source, dir } of getFormationSearchDirs(cwd)) {
     const candidate = path.join(dir, `${name}.json`);
     if (fs.existsSync(candidate)) {
-      return loadFormationFile(candidate, source);
+      const loaded = loadFormationFile(candidate, source);
+      if (loaded.name === name) return loaded;
     }
   }
-  const available = listFormations(cwd).map((f) => f.name).join(', ');
+  const all = listFormations(cwd);
+  const matched = all.find((f) => f.name === name);
+  if (matched) return matched;
+  const available = all.map((f) => f.name).join(', ');
   throw new Error(`Unknown formation "${name}". Available formations: ${available || '(none)'}`);
 }

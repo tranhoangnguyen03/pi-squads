@@ -1,8 +1,17 @@
-export function renderCharter({ squadName, workspace, goal, seats, createdAt, logPath, artifactsDir }) {
-  const rosterRows = seats
-    .map((s) => `| \`${s.role}\` | ${s.expertTitle} (\`${s.expert}\`) | \`${s.runtime}\` | \`${s.peerName}\` | \`${s.briefPath}\` |`)
-    .join('\n');
+export function renderRosterTable(seats) {
+  const rows = seats.map((s) => {
+    const title = s.expertTitle ? `${s.expertTitle} (\`${s.expert}\`)` : `\`${s.expert}\``;
+    const state = s.state || 'pending';
+    return `| \`${s.role}\` | ${title} | \`${s.runtime}\` | \`${state}\` | \`${s.peerName}\` | \`${s.briefPath}\` |`;
+  });
+  return [
+    '| Role | Expert | Runtime | State | Peer Name | Member Notes |',
+    '| --- | --- | --- | --- | --- | --- |',
+    ...rows,
+  ].join('\n');
+}
 
+export function renderCharter({ squadName, workspace, goal, seats, createdAt, logPath, artifactsDir }) {
   return `# Squad Charter — ${squadName}
 
 > **Ownership rule:** Only **Main** updates this file. All squad members read it as the shared source of truth.
@@ -16,9 +25,9 @@ export function renderCharter({ squadName, workspace, goal, seats, createdAt, lo
 ${goal || '_Describe the shared mission and what "done" looks like here._'}
 
 ## Roster
-| Role | Expert | Runtime | Peer Name | Member Notes |
-| --- | --- | --- | --- | --- |
-${rosterRows}
+<!-- pi-squads:roster:start -->
+${renderRosterTable(seats)}
+<!-- pi-squads:roster:end -->
 
 ## Agreed Decisions
 - _Main records verified decisions here._
@@ -29,6 +38,19 @@ ${rosterRows}
 ## Key Artifacts
 - _Link finished specs, audits, or deliverables saved under \`artifacts/\` or the workspace._
 `;
+}
+
+export function syncCharterRoster(charterContent, seats) {
+  const startMarker = '<!-- pi-squads:roster:start -->';
+  const endMarker = '<!-- pi-squads:roster:end -->';
+  const startIdx = charterContent.indexOf(startMarker);
+  const endIdx = charterContent.indexOf(endMarker);
+  if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) {
+    return charterContent;
+  }
+  const before = charterContent.slice(0, startIdx + startMarker.length);
+  const after = charterContent.slice(endIdx);
+  return `${before}\n${renderRosterTable(seats)}\n${after}`;
 }
 
 export function renderMemberBrief({ squadName, workspace, seat, expert, charterPath, logPath, artifactsDir }) {

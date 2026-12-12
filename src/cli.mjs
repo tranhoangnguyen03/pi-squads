@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { listExperts } from './experts.mjs';
 import { listFormations } from './formations.mjs';
-import { canonicalizeWorkspace, getSquadsHome } from './paths.mjs';
+import { canonicalizeWorkspace, getPackageRoot, getSquadsHome } from './paths.mjs';
 import {
   addSeat,
   appendSquadLog,
@@ -20,19 +23,41 @@ Usage:
   pi-squads formations [--cwd <dir>] [--json]
   pi-squads list [--cwd <dir>] [--all] [--json]
   pi-squads prepare <squad> [role:expert | expert ...] [--formation <name>] [--goal <text>]
-                    [--runtime <role=pi|agy>] [--model <role=id>] [--cwd <dir>] [--json]
+                    [--runtime <pi|agy | role=pi|agy>] [--model <id | role=id>] [--cwd <dir>] [--json]
   pi-squads bind <squad> --role <role> --peer-id <uuid> [--kickoff-msg-id <id>] [--cwd <dir>] [--json]
   pi-squads status <squad> [--cwd <dir>] [--json]
   pi-squads park <squad> [--note <text>] [--cwd <dir>] [--json]
   pi-squads regroup <squad> [--focus <text>] [--cwd <dir>] [--json]
-  pi-squads add <squad> <expert> [--role <alias>] [--runtime <pi|agy>] [--model <id>] [--cwd <dir>] [--json]
+  pi-squads add <squad> <role:expert | expert> [--role <alias>] [--runtime <pi|agy>] [--model <id>] [--cwd <dir>] [--json]
   pi-squads retire <squad> --role <role> [--reason <text>] [--cwd <dir>] [--json]
   pi-squads log <squad> --who <name> --text <entry> [--cwd <dir>] [--json]
+  pi-squads install-agy [--target <dir>] [--json]
 
 Storage:
   Private global home defaults to ~/.pi-squads (override via PI_SQUADS_HOME).
   Working folders (Git repos, SharePoint mirrors) are never modified by squad state.
 `;
+
+const VALUE_FLAGS = new Set([
+  '--cwd',
+  '--formation',
+  '--goal',
+  '--role',
+  '--peer-id',
+  '--kickoff-msg-id',
+  '--note',
+  '--focus',
+  '--reason',
+  '--who',
+  '--text',
+  '--target',
+]);
+
+function splitKeyValue(raw) {
+  const idx = raw.indexOf('=');
+  if (idx === -1) return null;
+  return [raw.slice(0, idx).trim(), raw.slice(idx + 1).trim()];
+}
 
 function parseArgs(argv) {
   const positionals = [];
@@ -42,61 +67,90 @@ function parseArgs(argv) {
   };
 
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--help' || arg === '-h') {
+    const rawArg = argv[i];
+    if (rawArg === '--help' || rawArg === '-h') {
       flags.help = true;
-    } else if (arg === '--json') {
+      continue;
+    }
+    if (rawArg === '--json') {
       flags.json = true;
-    } else if (arg === '--all') {
+      continue;
+    }
+    if (rawArg === '--all') {
       flags.all = true;
-    } else if (
-      arg === '--cwd' ||
-      arg === '--formation' ||
-      arg === '--goal' ||
-      arg === '--role' ||
-      arg === '--peer-id' ||
-      arg === '--kickoff-msg-id' ||
-      arg === '--note' ||
-      arg === '--focus' ||
-      arg === '--reason' ||
-      arg === '--who' ||
-      arg === '--text'
-    ) {
-      const value = argv[i + 1];
-      if (value === undefined) throw new Error(`Missing value for ${arg}`);
+      continue;
+    }
+
+    let flagName = rawArg;
+    let inlineValue;
+    if (rawArg.startsWith('--') && rawArg.includes('=')) {
+      const eqIdx = rawArg.indexOf('=');
+      flagName = rawArg.slice(0, eqIdx);
+      inlineValue = rawArg.slice(eqIdx + 1);
+    }
+
+    const readValue = () => {
+      if (inlineValue !== undefined) return inlineValue;
+      const next = argv[i + 1];
+      if (next === undefined) throw new Error(`Missing value for ${flagName}`);
       i += 1;
-      const key = arg.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return next;
+    };
+
+    if (VALUE_FLAGS.has(flagName)) {
+      const value = readValue();
+      const key = flagName.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
       flags[key] = value;
-    } else if (arg === '--runtime') {
-      const value = argv[i + 1];
-      if (value === undefined) throw new Error('Missing value for --runtime');
-      i += 1;
-      if (value.includes('=')) {
-        const [k, v] = value.split('=');
-        flags.runtimeMap[k.trim()] = v.trim();
+    } else if (flagName === '--runtime') {
+      const value = readValue();
+      const kv = splitKeyValue(value);
+      if (kv) {
+        flags.runtimeMap[kv[0]] = kv[1];
+        flags.hasScopedRuntime = true;
       } else {
         flags.runtime = value.trim();
         flags.runtimeMap['*'] = value.trim();
       }
-    } else if (arg === '--model') {
-      const value = argv[i + 1];
-      if (value === undefined) throw new Error('Missing value for --model');
-      i += 1;
-      if (value.includes('=')) {
-        const [k, v] = value.split('=');
-        flags.modelMap[k.trim()] = v.trim();
+    } else if (flagName === '--model') {
+      const value = readValue();
+      const kv = splitKeyValue(value);
+      if (kv) {
+        flags.modelMap[kv[0]] = kv[1];
+        flags.hasScopedModel = true;
       } else {
         flags.model = value.trim();
         flags.modelMap['*'] = value.trim();
       }
-    } else if (arg.startsWith('-')) {
-      throw new Error(`Unknown flag: ${arg}`);
+    } else if (rawArg.startsWith('-')) {
+      throw new Error(`Unknown flag: ${rawArg}`);
     } else {
-      positionals.push(arg);
+      positionals.push(rawArg);
     }
   }
 
   return { positionals, flags };
+}
+
+function installAntigravityPlugin(targetDir) {
+  const pkgRoot = getPackageRoot();
+  const dest = targetDir
+    ? path.resolve(targetDir)
+    : path.join(os.homedir(), '.gemini', 'config', 'plugins', 'pi-squads');
+  const pluginSrc = path.join(pkgRoot, 'plugins', 'antigravity');
+
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.mkdirSync(dest, { recursive: true });
+  fs.cpSync(pluginSrc, dest, { recursive: true });
+  for (const dirName of ['bin', 'src', 'catalog']) {
+    fs.cpSync(path.join(pkgRoot, dirName), path.join(dest, dirName), { recursive: true });
+  }
+  const binPath = path.join(dest, 'bin', 'pi-squads.mjs');
+  try {
+    fs.chmodSync(binPath, 0o755);
+  } catch {
+    // Ignore chmod failures on filesystems that do not support POSIX modes
+  }
+  return { pluginDir: dest, cliPath: binPath };
 }
 
 function writeOut(io, jsonMode, payload, humanText) {
@@ -216,7 +270,9 @@ export async function runCli(
       if (!squadName) throw new Error('Usage: pi-squads park <squad> [--note <text>]');
       const result = parkSquad({ cwd, squadName, note: flags.note || '' });
       const lines = [
-        `Marked squad "${result.squad.name}" as parked.`,
+        result.alreadyParked
+          ? `Squad "${result.squad.name}" is already parked.`
+          : `Marked squad "${result.squad.name}" as parked.`,
         ...result.seatsToStop.map((s) => `- stop ${s.peerName} (${s.runtime}, id=${s.peerId})`),
       ];
       writeOut(io, jsonMode, result, lines.join('\n'));
@@ -228,8 +284,9 @@ export async function runCli(
       if (!squadName) throw new Error('Usage: pi-squads regroup <squad> [--focus <text>]');
       const result = regroupSquad({ cwd, squadName, focus: flags.focus || '' });
       const lines = [
-        `Regrouping squad "${result.squad.name}" (${result.seatsToWake.length} seat(s)):`,
+        `Regrouping squad "${result.squad.name}" (${result.seatsToWake.length} seat(s) to wake, ${result.pendingSeats.length} pending):`,
         ...result.seatsToWake.map((s) => `- wake ${s.peerName} (${s.runtime}, id=${s.peerId})`),
+        ...result.pendingSeats.map((s) => `- pending ${s.peerName} (${s.runtime}, not yet bound)`),
       ];
       writeOut(io, jsonMode, result, lines.join('\n'));
       return 0;
@@ -238,6 +295,12 @@ export async function runCli(
     if (cmd === 'add') {
       const [squadName, expertId] = rest;
       if (!squadName || !expertId) throw new Error('Usage: pi-squads add <squad> <expert> [--role <alias>]');
+      if (flags.hasScopedRuntime) {
+        throw new Error('For "add", pass --runtime <pi|agy> directly (without "role=").');
+      }
+      if (flags.hasScopedModel) {
+        throw new Error('For "add", pass --model <id> directly (without "role=").');
+      }
       const result = addSeat({
         cwd,
         squadName,
@@ -263,7 +326,9 @@ export async function runCli(
         io,
         jsonMode,
         result,
-        `Retired seat "${result.seat.role}" (${result.seat.peerName})${result.stopTarget ? ` — stop id=${result.stopTarget.peerId}` : ''}`
+        result.alreadyRetired
+          ? `Seat "${result.seat.role}" is already retired.`
+          : `Retired seat "${result.seat.role}" (${result.seat.peerName})${result.stopTarget ? ` — stop id=${result.stopTarget.peerId}` : ''}`
       );
       return 0;
     }
@@ -273,6 +338,17 @@ export async function runCli(
       if (!squadName || !flags.text) throw new Error('Usage: pi-squads log <squad> --who <name> --text <entry>');
       const result = appendSquadLog({ cwd, squadName, who: flags.who || 'Main', text: flags.text });
       writeOut(io, jsonMode, result, result.entry);
+      return 0;
+    }
+
+    if (cmd === 'install-agy') {
+      const result = installAntigravityPlugin(flags.target);
+      writeOut(
+        io,
+        jsonMode,
+        result,
+        `Installed self-contained Antigravity plugin to ${result.pluginDir} (CLI: ${result.cliPath})`
+      );
       return 0;
     }
 

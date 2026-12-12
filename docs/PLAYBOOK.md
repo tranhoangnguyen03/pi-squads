@@ -14,14 +14,15 @@ Research across modern multi-agent teams (blackboard systems, Claude Code Agent 
 ├── formations/                            # Optional starter team lists
 └── workspaces/
     └── my-app-9f3c/                       # Automatically linked to your working folder
-        └── checkout/                      # One folder per squad
-            ├── CHARTER.md                 # ONLY Main updates this (shared goal, decisions, links)
-            ├── log.md                     # Bulletin board: anyone can add a dated line at the bottom
-            ├── squad.json                 # Roster: working folder + exact open window IDs
-            ├── members/                   # Each expert writes ONLY to their own file (all can read)
-            │   ├── backend.md             # Job description + Backend's running notes
-            │   └── designer.md            # Job description + Designer's running notes
-            └── artifacts/                 # Draft specs, reviews, diagrams, plans
+        └── squads/
+            └── checkout/                  # One folder per squad
+                ├── CHARTER.md             # ONLY Main updates this (shared goal, decisions, links)
+                ├── log.md                 # Bulletin board: anyone can add a dated line at the bottom
+                ├── squad.json             # Roster: working folder + exact open window IDs
+                ├── members/               # Each expert writes ONLY to their own file (all can read)
+                │   ├── backend.md         # Job description + Backend's running notes
+                │   └── designer.md        # Job description + Designer's running notes
+                └── artifacts/             # Draft specs, reviews, diagrams, plans
 ```
 
 **Why this simple split works so well:**

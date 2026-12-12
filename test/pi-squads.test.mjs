@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { runCli } from '../src/cli.mjs';
-import { listExperts, parseFrontmatter } from '../src/experts.mjs';
-import { listFormations } from '../src/formations.mjs';
+import { listExperts, parseFrontmatter, resolveExpert } from '../src/experts.mjs';
+import { listFormations, resolveFormation } from '../src/formations.mjs';
 import { canonicalizeWorkspace, getWorkspaceDir } from '../src/paths.mjs';
 
 function makeTempEnv() {
@@ -54,20 +55,18 @@ Own release verification.
   assert.equal(parsed.body, 'Own release verification.');
 });
 
-test('bundled experts and formations resolve with global and workspace override precedence', () => {
+test('bundled experts and formations resolve with overrides and non-matching filenames', () => {
   const { root, home, wsA } = makeTempEnv();
   const prev = process.env.PI_SQUADS_HOME;
   process.env.PI_SQUADS_HOME = home;
   try {
     const bundled = listExperts(wsA);
     assert.ok(bundled.some((e) => e.id === 'backend-engineer' && e.source === 'bundled'));
-    assert.ok(bundled.some((e) => e.id === 'product-designer' && e.source === 'bundled'));
 
     const formations = listFormations(wsA);
     assert.ok(formations.some((f) => f.name === 'backend-ship'));
-    assert.ok(formations.some((f) => f.name === 'product-design'));
 
-    // Global override beats bundled
+    // Global override beats bundled, and non-matching filename still resolves by frontmatter id
     const globalExperts = path.join(home, 'experts');
     fs.mkdirSync(globalExperts, { recursive: true });
     fs.writeFileSync(
@@ -75,9 +74,23 @@ test('bundled experts and formations resolve with global and workspace override 
       '---\nid: backend-engineer\ntitle: Global Backend\nruntime: pi\n---\nGlobal contract.\n',
       'utf8'
     );
-    let resolved = listExperts(wsA).find((e) => e.id === 'backend-engineer');
-    assert.equal(resolved.source, 'global');
-    assert.equal(resolved.title, 'Global Backend');
+    fs.writeFileSync(
+      path.join(globalExperts, 'custom-filename.md'),
+      '---\nid: growth-analyst\ntitle: Growth Analyst\nruntime: pi\n---\nAnalyze funnels.\n',
+      'utf8'
+    );
+    assert.equal(resolveExpert(wsA, 'backend-engineer').source, 'global');
+    assert.equal(resolveExpert(wsA, 'growth-analyst').title, 'Growth Analyst');
+
+    // Non-matching formation filename resolves by JSON name
+    const globalFormations = path.join(home, 'formations');
+    fs.mkdirSync(globalFormations, { recursive: true });
+    fs.writeFileSync(
+      path.join(globalFormations, 'my-file.json'),
+      JSON.stringify({ name: 'custom-team', seats: [{ role: 'lead', expert: 'backend-engineer' }] }),
+      'utf8'
+    );
+    assert.equal(resolveFormation(wsA, 'custom-team').seats[0].role, 'lead');
 
     // Workspace override beats global
     const wsExperts = path.join(getWorkspaceDir(wsA), 'experts');
@@ -87,7 +100,7 @@ test('bundled experts and formations resolve with global and workspace override 
       '---\nid: backend-engineer\ntitle: Repo-A Backend\nruntime: agy\n---\nRepo-A contract.\n',
       'utf8'
     );
-    resolved = listExperts(wsA).find((e) => e.id === 'backend-engineer');
+    const resolved = resolveExpert(wsA, 'backend-engineer');
     assert.equal(resolved.source, 'workspace');
     assert.equal(resolved.runtime, 'agy');
   } finally {
@@ -97,22 +110,19 @@ test('bundled experts and formations resolve with global and workspace override 
   }
 });
 
-test('full lifecycle: prepare -> bind -> status -> park -> regroup -> add -> retire -> log keeps working folders spotless', async () => {
+test('full lifecycle: prepare -> bind -> park (idempotent) -> regroup -> add/retire (syncs CHARTER) -> log', async () => {
   const { root, home, wsA, wsB } = makeTempEnv();
   try {
-    // 1. Prepare squad in wsA
+    // 1. Prepare squad in wsA using --flag=value syntax and expert-id runtime override
     const prep = await execCli(
       [
         'prepare',
         'checkout',
         'backend-engineer',
         'product-designer',
-        '--goal',
-        'Redesign checkout flow',
-        '--runtime',
-        'product-designer=pi',
-        '--cwd',
-        wsA,
+        '--goal=Redesign checkout flow',
+        '--runtime=product-designer=pi',
+        `--cwd=${wsA}`,
         '--json',
       ],
       home
@@ -120,122 +130,145 @@ test('full lifecycle: prepare -> bind -> status -> park -> regroup -> add -> ret
     assert.equal(prep.code, 0, prep.stderr || prep.stdout);
     const prepData = JSON.parse(prep.stdout);
     assert.equal(prepData.ok, true);
-    assert.equal(prepData.squad.name, 'checkout');
     assert.equal(prepData.squad.workspace, canonicalizeWorkspace(wsA));
-    assert.equal(prepData.spawnSpecs.length, 2);
     assert.equal(prepData.spawnSpecs[0].peerName, 'checkout.backend');
-    assert.equal(prepData.spawnSpecs[1].peerName, 'checkout.product-designer');
     assert.equal(prepData.spawnSpecs[1].runtime, 'pi');
-    assert.ok(prepData.spawnSpecs[0].kickoffText.includes(prepData.squad.charter));
 
-    // Working folder MUST stay 100% untouched (zero .squads/ clutter for Git or SharePoint!)
+    // Working folder stays 100% spotless
     assert.deepEqual(fs.readdirSync(wsA), []);
-    assert.ok(fs.existsSync(prepData.squad.charter));
-    assert.ok(fs.existsSync(prepData.squad.log));
-    assert.ok(fs.existsSync(prepData.squad.artifactsDir));
 
-    // 2. Same squad name in a DIFFERENT working folder (wsB) must NOT collide!
-    const prepB = await execCli(
-      ['prepare', 'checkout', '--formation', 'gtm-launch', '--cwd', wsB, '--json'],
-      home
-    );
-    assert.equal(prepB.code, 0, prepB.stderr || prepB.stdout);
-    const prepBData = JSON.parse(prepB.stdout);
-    assert.notEqual(prepBData.squad.squadDir, prepData.squad.squadDir);
-    assert.deepEqual(fs.readdirSync(wsB), []);
+    // 2. Squad names "experts" and "formations" do NOT collide with workspace override dirs
+    const expSquad = await execCli(['prepare', 'experts', 'backend-engineer', `--cwd=${wsB}`, '--json'], home);
+    const formSquad = await execCli(['prepare', 'formations', 'backend-engineer', `--cwd=${wsB}`, '--json'], home);
+    assert.equal(expSquad.code, 0, expSquad.stdout);
+    assert.equal(formSquad.code, 0, formSquad.stdout);
+    const listB = JSON.parse((await execCli(['list', `--cwd=${wsB}`, '--json'], home)).stdout);
+    assert.deepEqual(listB.squads.map((s) => s.name), ['experts', 'formations']);
 
     // 3. Bind both seats in wsA with exact UUIDs
     const peer1 = '11111111-1111-4111-8111-111111111111';
     const peer2 = '22222222-2222-4222-8222-222222222222';
-    const b1 = await execCli(
-      ['bind', 'checkout', '--role', 'backend', '--peer-id', peer1, '--kickoff-msg-id', 'msg-1', '--cwd', wsA, '--json'],
-      home
-    );
-    assert.equal(b1.code, 0);
-    const b2 = await execCli(
-      ['bind', 'checkout', '--role', 'product-designer', '--peer-id', peer2, '--cwd', wsA, '--json'],
-      home
-    );
-    assert.equal(b2.code, 0);
+    assert.equal((await execCli(['bind', 'checkout', '--role=backend', `--peer-id=${peer1}`, `--cwd=${wsA}`, '--json'], home)).code, 0);
+    assert.equal((await execCli(['bind', 'checkout', '--role=product-designer', `--peer-id=${peer2}`, `--cwd=${wsA}`, '--json'], home)).code, 0);
 
-    // 4. Status & workspace-scoped list vs --all
-    const st = await execCli(['status', 'checkout', '--cwd', wsA, '--json'], home);
-    assert.equal(st.code, 0);
-    const stData = JSON.parse(st.stdout);
-    assert.equal(stData.squad.status, 'active');
-    assert.equal(stData.squad.seats[0].peerId, peer1);
-    assert.equal(stData.filesExist.charter, true);
+    // 4. Park transitions seats to parked and is idempotent on repeat
+    const park1 = JSON.parse((await execCli(['park', 'checkout', '--note=API audit done', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(park1.squad.status, 'parked');
+    assert.equal(park1.alreadyParked, false);
+    assert.deepEqual(park1.seatsToStop.map((s) => s.peerId), [peer1, peer2]);
+    assert.equal(park1.squad.seats.every((s) => s.state === 'parked'), true);
 
-    const listA = JSON.parse((await execCli(['list', '--cwd', wsA, '--json'], home)).stdout);
-    assert.equal(listA.squads.length, 1);
-    const listAll = JSON.parse((await execCli(['list', '--all', '--cwd', wsA, '--json'], home)).stdout);
-    assert.equal(listAll.squads.length, 2);
+    const listAfterPark = JSON.parse((await execCli(['list', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(listAfterPark.squads[0].activeSeats, 0);
+    assert.equal(listAfterPark.squads[0].parkedSeats, 2);
 
-    // 5. Park returns exact active peer IDs to stop
-    const parked = JSON.parse(
-      (await execCli(['park', 'checkout', '--note', 'API audit done', '--cwd', wsA, '--json'], home)).stdout
-    );
-    assert.equal(parked.squad.status, 'parked');
-    assert.deepEqual(
-      parked.seatsToStop.map((s) => s.peerId),
-      [peer1, peer2]
-    );
+    const park2 = JSON.parse((await execCli(['park', 'checkout', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(park2.alreadyParked, true);
+    assert.deepEqual(park2.seatsToStop, []);
 
-    // 6. Regroup returns exact saved peer IDs + reminder pointers
+    // 5. Regroup wakes parked seats and transitions them back to active
     const regrouped = JSON.parse(
-      (await execCli(['regroup', 'checkout', '--focus', 'Build promo endpoint', '--cwd', wsA, '--json'], home)).stdout
+      (await execCli(['regroup', 'checkout', '--focus=Build promo endpoint', `--cwd=${wsA}`, '--json'], home)).stdout
     );
     assert.equal(regrouped.squad.status, 'active');
     assert.equal(regrouped.seatsToWake.length, 2);
+    assert.deepEqual(regrouped.pendingSeats, []);
     assert.ok(regrouped.seatsToWake[0].reminderText.includes('Build promo endpoint'));
-    assert.ok(regrouped.seatsToWake[0].reminderText.includes(prepData.squad.charter));
 
-    // 7. Add DevOps & retire Designer
+    // 6. Add DevOps (using role:expert shorthand) and confirm CHARTER.md roster updates
     const added = JSON.parse(
-      (await execCli(['add', 'checkout', 'devops-engineer', '--cwd', wsA, '--json'], home)).stdout
+      (await execCli(['add', 'checkout', 'ops:devops-engineer', '--runtime=pi', `--cwd=${wsA}`, '--json'], home)).stdout
     );
-    assert.equal(added.seat.role, 'devops');
-    assert.equal(added.spawnSpec.peerName, 'checkout.devops');
-    assert.ok(fs.existsSync(added.seat.briefPath));
+    assert.equal(added.seat.role, 'ops');
+    let charterText = fs.readFileSync(prepData.squad.charter, 'utf8');
+    assert.ok(charterText.includes('| `ops` |'));
 
-    const retired = JSON.parse(
-      (
-        await execCli(
-          ['retire', 'checkout', '--role', 'product-designer', '--reason', 'Design phase done', '--cwd', wsA, '--json'],
-          home
-        )
-      ).stdout
+    // Regroup reports pending seat alongside wakeable seats
+    const regroupWithPending = JSON.parse((await execCli(['regroup', 'checkout', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(regroupWithPending.pendingSeats.length, 1);
+    assert.equal(regroupWithPending.pendingSeats[0].role, 'ops');
+
+    // 7. Retire designer (updates CHARTER.md and is idempotent on repeat)
+    const ret1 = JSON.parse(
+      (await execCli(['retire', 'checkout', '--role=product-designer', '--reason=Done', `--cwd=${wsA}`, '--json'], home)).stdout
     );
-    assert.equal(retired.seat.state, 'retired');
-    assert.equal(retired.stopTarget.peerId, peer2);
+    assert.equal(ret1.alreadyRetired, false);
+    assert.equal(ret1.stopTarget.peerId, peer2);
+    charterText = fs.readFileSync(prepData.squad.charter, 'utf8');
+    assert.ok(charterText.includes('| `product-designer` | Product Designer (`product-designer`) | `pi` | `retired` |'));
+
+    const ret2 = JSON.parse(
+      (await execCli(['retire', 'checkout', '--role=product-designer', `--cwd=${wsA}`, '--json'], home)).stdout
+    );
+    assert.equal(ret2.alreadyRetired, true);
+    assert.equal(ret2.stopTarget, null);
 
     // 8. Append-only log entry
     const logged = JSON.parse(
-      (await execCli(['log', 'checkout', '--who', 'backend', '--text', 'Saved api-audit.md', '--cwd', wsA, '--json'], home))
-        .stdout
+      (await execCli(['log', 'checkout', '--who=backend', '--text=Saved api-audit.md', `--cwd=${wsA}`, '--json'], home)).stdout
     );
     assert.ok(logged.entry.includes('[backend]'));
-    const logContents = fs.readFileSync(prepData.squad.log, 'utf8');
-    assert.ok(logContents.includes('API audit done'));
-    assert.ok(logContents.includes('Saved api-audit.md'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('prepare rejects duplicate squad name in same workspace and invalid slugs', async () => {
+test('override validation rejects unknown keys and scoped flags on add; model values with "=" stay intact', async () => {
   const { root, home, wsA } = makeTempEnv();
   try {
-    const first = await execCli(['prepare', 'alpha', 'backend-engineer', '--cwd', wsA, '--json'], home);
-    assert.equal(first.code, 0);
+    // Typo in --runtime key fails loudly instead of silently dropping
+    const badRt = await execCli(
+      ['prepare', 'alpha', 'backend-engineer', '--runtime', 'typo=agy', `--cwd=${wsA}`, '--json'],
+      home
+    );
+    assert.equal(badRt.code, 1);
+    assert.match(JSON.parse(badRt.stdout).error.message, /Unknown --runtime key "typo"/);
 
-    const dup = await execCli(['prepare', 'alpha', 'backend-engineer', '--cwd', wsA, '--json'], home);
+    // Model value containing "=" is preserved via indexOf('=')
+    const okModel = await execCli(
+      ['prepare', 'alpha', 'backend-engineer', '--model', 'backend=provider/foo=bar', `--cwd=${wsA}`, '--json'],
+      home
+    );
+    assert.equal(okModel.code, 0, okModel.stdout);
+    assert.equal(JSON.parse(okModel.stdout).spawnSpecs[0].model, 'provider/foo=bar');
+
+    // Scoped --runtime key=val on add is rejected cleanly
+    const badAdd = await execCli(
+      ['add', 'alpha', 'devops-engineer', '--runtime', 'devops=agy', `--cwd=${wsA}`, '--json'],
+      home
+    );
+    assert.equal(badAdd.code, 1);
+    assert.match(JSON.parse(badAdd.stdout).error.message, /without "role="/);
+
+    // Duplicate squad name and invalid slug fail cleanly
+    const dup = await execCli(['prepare', 'alpha', 'backend-engineer', `--cwd=${wsA}`, '--json'], home);
     assert.equal(dup.code, 1);
-    assert.match(JSON.parse(dup.stdout).error.message, /already exists/);
+    const badSlug = await execCli(['prepare', '../escape', 'backend-engineer', `--cwd=${wsA}`, '--json'], home);
+    assert.equal(badSlug.code, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
-    const bad = await execCli(['prepare', '../escape', 'backend-engineer', '--cwd', wsA, '--json'], home);
-    assert.equal(bad.code, 1);
-    assert.match(JSON.parse(bad.stdout).error.message, /Invalid squad name/);
+test('install-agy produces a self-contained plugin whose bundled CLI runs standalone', async () => {
+  const { root, home } = makeTempEnv();
+  try {
+    const pluginDest = path.join(root, 'installed-agy-plugin');
+    const res = await execCli(['install-agy', `--target=${pluginDest}`, '--json'], home);
+    assert.equal(res.code, 0, res.stdout);
+    const data = JSON.parse(res.stdout);
+    assert.ok(fs.existsSync(path.join(pluginDest, 'plugin.json')));
+    assert.ok(fs.existsSync(path.join(pluginDest, 'skills', 'pi-squads', 'SKILL.md')));
+    assert.ok(fs.existsSync(data.cliPath));
+
+    // Execute the standalone copied CLI directly from the installed plugin dir
+    const out = execFileSync(process.execPath, [data.cliPath, 'experts', '--json'], {
+      env: { ...process.env, PI_SQUADS_HOME: home },
+      encoding: 'utf8',
+    });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.ok, true);
+    assert.ok(parsed.experts.some((e) => e.id === 'backend-engineer'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

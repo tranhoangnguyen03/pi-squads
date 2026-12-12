@@ -9,8 +9,12 @@ const __dirname = path.dirname(__filename);
 
 export const SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+export function getPackageRoot() {
+  return path.resolve(__dirname, '..');
+}
+
 export function getBundledCatalogDir() {
-  return path.resolve(__dirname, '..', 'catalog');
+  return path.join(getPackageRoot(), 'catalog');
 }
 
 export function getSquadsHome() {
@@ -22,7 +26,9 @@ export function getSquadsHome() {
 export function canonicalizeWorkspace(cwd = process.cwd()) {
   const resolved = path.resolve(cwd);
   try {
-    return fs.realpathSync(resolved);
+    return typeof fs.realpathSync.native === 'function'
+      ? fs.realpathSync.native(resolved)
+      : fs.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -30,11 +36,12 @@ export function canonicalizeWorkspace(cwd = process.cwd()) {
 
 export function getWorkspaceKey(cwd = process.cwd()) {
   const canonical = canonicalizeWorkspace(cwd);
+  const hashInput = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
   const base = path.basename(canonical)
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '') || 'workspace';
-  const shortHash = crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 8);
+  const shortHash = crypto.createHash('sha256').update(hashInput).digest('hex').slice(0, 8);
   return `${base.slice(0, 40)}-${shortHash}`;
 }
 
@@ -42,9 +49,13 @@ export function getWorkspaceDir(cwd = process.cwd()) {
   return path.join(getSquadsHome(), 'workspaces', getWorkspaceKey(cwd));
 }
 
+export function getWorkspaceSquadsDir(cwd = process.cwd()) {
+  return path.join(getWorkspaceDir(cwd), 'squads');
+}
+
 export function getSquadDir(cwd, squadName) {
   validateSlug(squadName, 'squad name');
-  return path.join(getWorkspaceDir(cwd), squadName);
+  return path.join(getWorkspaceSquadsDir(cwd), squadName);
 }
 
 export function validateSlug(value, label = 'name') {
