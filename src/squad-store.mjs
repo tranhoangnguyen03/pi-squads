@@ -53,14 +53,18 @@ function readLockOwner(lockPath) {
 
 function tryReclaimStaleLock(lockPath, expectedToken) {
   const reclaimPath = `${lockPath}.reclaim`;
+  const reclaimToken = `${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
   let rfd = null;
   try {
     rfd = fs.openSync(reclaimPath, 'wx');
+    fs.writeFileSync(rfd, `${JSON.stringify({ pid: process.pid, token: reclaimToken })}\n`, 'utf8');
   } catch (err) {
     if (err?.code === 'EEXIST') {
       try {
         const rstat = fs.statSync(reclaimPath);
-        if (Date.now() - rstat.mtimeMs > LOCK_STALE_MS) {
+        const owner = readLockOwner(reclaimPath);
+        const ownerDead = owner?.pid ? !isPidAlive(owner.pid) : Date.now() - rstat.mtimeMs > LOCK_STALE_MS;
+        if (ownerDead && Date.now() - rstat.mtimeMs > 100) {
           fs.rmSync(reclaimPath, { force: true });
         }
       } catch {
@@ -93,7 +97,10 @@ function tryReclaimStaleLock(lockPath, expectedToken) {
       // ignore
     }
     try {
-      fs.rmSync(reclaimPath, { force: true });
+      const currentReclaim = readLockOwner(reclaimPath);
+      if (currentReclaim?.token === reclaimToken) {
+        fs.rmSync(reclaimPath, { force: true });
+      }
     } catch {
       // ignore
     }
