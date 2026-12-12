@@ -131,18 +131,24 @@ export function resolvePiCommsBin(env = process.env) {
   const explicit = env.PI_COMMS_BIN?.trim();
   if (explicit && fs.existsSync(explicit)) return explicit;
 
-  const binName = process.platform === 'win32' ? 'pi-comms.cmd' : 'pi-comms';
+  const binNames = process.platform === 'win32'
+    ? ['pi-comms.cmd', 'pi-comms-agy.cmd']
+    : ['pi-comms', 'pi-comms-agy'];
   const envPath = env.PATH || '';
-  for (const dir of envPath.split(path.delimiter).filter(Boolean)) {
-    const candidate = path.join(dir, binName);
-    if (fs.existsSync(candidate)) return candidate;
+  for (const binName of binNames) {
+    for (const dir of envPath.split(path.delimiter).filter(Boolean)) {
+      const candidate = path.join(dir, binName);
+      if (fs.existsSync(candidate)) return candidate;
+    }
   }
 
   const home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  const agentDir = env.PI_CODING_AGENT_DIR?.trim() || path.join(home, '.pi', 'agent');
   const fallbacks = [
-    path.join(home, '.local', 'bin', binName),
-    path.join(home, '.pi', 'agent', 'npm', 'node_modules', '.bin', binName),
-    path.join(home, '.pi', 'agent', 'npm', 'node_modules', 'pi-comms', 'dist', 'antigravity', 'pi-comms.js'),
+    ...binNames.map((b) => path.join(home, '.local', 'bin', b)),
+    ...binNames.map((b) => path.join(agentDir, 'npm', 'node_modules', '.bin', b)),
+    path.join(agentDir, 'npm', 'node_modules', 'pi-comms', 'dist', 'antigravity', 'pi-comms.js'),
+    path.join(agentDir, 'npm', 'node_modules', 'pi-comms', 'dist', 'antigravity', 'cli.js'),
   ];
   for (const candidate of fallbacks) {
     if (fs.existsSync(candidate)) return candidate;

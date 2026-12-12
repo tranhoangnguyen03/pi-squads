@@ -188,7 +188,20 @@ export default function piSquadsExtension(pi) {
         if (!win) return;
         const targetSummary = `${win.name || win.id} (${win.id.slice(0, 8)}${win.cwd ? `, ${win.cwd}` : ''})`;
         if (win.status !== 'online') {
-          const act = await ctx.ui.select(`${targetSummary} is saved offline`, ['Wake window', 'Cancel']);
+          const actions = win.managed ? ['Close window', 'Wake window', 'Cancel'] : ['Wake window', 'Cancel'];
+          const act = await ctx.ui.select(
+            `${targetSummary} is ${win.managed ? 'disconnected / starting (managed)' : 'saved offline'}`,
+            actions,
+          );
+          if (act === 'Close window') {
+            try {
+              await runCommsWindowAction('stop', win.id, win.runtime);
+              ctx.ui.notify(`Closed ${win.name || win.id}.`, 'info');
+            } catch (err) {
+              ctx.ui.notify(err instanceof Error ? err.message : String(err), 'error');
+            }
+            return;
+          }
           if (act !== 'Wake window') return;
           try {
             await runCommsWindowAction('wake', win.id, win.runtime);
