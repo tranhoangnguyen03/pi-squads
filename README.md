@@ -1,15 +1,17 @@
 # `pi-squads`
 
-Assemble, park, and regroup named teams of AI experts across **Pi** and **Antigravity (`agy`)**—built cleanly on top of [`pi-comms`](https://github.com/tranhoangnguyen03/pi-comms) (`>= 0.5.0`).
+Your single Captain's front door for assembling, viewing, parking, and regrouping mixed-runtime teams of AI experts across **Pi** and **Antigravity (`agy`)** — built cleanly on top of [`pi-comms`](https://github.com/tranhoangnguyen03/pi-comms) (`>= 0.6.0`).
 
+- **One Captain's View (4 tabs):** Open `/squads` in Pi, `/pi-squads:squads` in Antigravity, or `pi-squads` in any terminal to see **Squads**, **Experts & Presets**, **all open & saved Windows** (across Pi and Antigravity), and a built-in **plain-English Guide & Glossary**.
+- **Full mixed-runtime teams:** Lead a mixed Pi + Antigravity squad from either Pi or Antigravity via `comms_windows` — no single-runtime limits.
 - **Private by default (`~/.pi-squads/`):** Never drops hidden files into your Git repo or cloud-synced folders (SharePoint, Dropbox, OneDrive).
-- **Composable experts, not rigid packs:** Each expert is one small `.md` file (`backend-engineer`, `frontend-engineer`, `product-designer`, `devops-engineer`, `security-reviewer`, `product-marketer`, or your own custom roles under `~/.pi-squads/experts/`).
+- **Composable experts:** Six built-in specialists (`backend-engineer`, `frontend-engineer`, `product-designer`, `devops-engineer`, `security-reviewer`, `product-marketer`), three ready-made presets (`backend-ship`, `product-design`, `gtm-launch`), and one-command custom experts (`pi-squads create-expert`).
 - **Ownership-split shared memory:**
   - `CHARTER.md` — only **Main** updates it (shared goal, agreed decisions, roster, links)
   - `members/<role>.md` — each expert owns only their own role & running notes
   - `log.md` — append-only dated bulletin board
   - `artifacts/` — shared deliverables folder
-- **Preserves `pi-comms` security & auto-approval:** `pi-squads` manages files, briefs, and rosters only; your live Main session calls `pi-comms` directly to open, wake, stop, and message windows.
+- **Preserves `pi-comms` consent & auto-approval:** `pi-squads` manages files, briefs, and the Captain's View; your live Main session calls `comms_windows` directly so fresh-spawn auto-approval stays intact.
 
 ## Installation
 
@@ -17,10 +19,10 @@ Assemble, park, and regroup named teams of AI experts across **Pi** and **Antigr
 ```sh
 pi install /path/to/pi-squads   # or npm:pi-squads once published
 ```
-Pi automatically loads `skills/pi-squads/SKILL.md`, which invokes the bundled `bin/pi-squads.mjs` even if `pi-squads` is not globally on `$PATH`.
+Pi automatically loads both the **`/squads`** interactive Captain's View extension (`extensions/pi-squads.mjs`) and the `pi-squads` skill (`skills/pi-squads/SKILL.md`).
 
 ### Antigravity (`agy`)
-Install the self-contained Antigravity plugin (includes `SKILL.md` + `bin/`, `src/`, and `catalog/`):
+Install the self-contained Antigravity plugin (includes `/pi-squads:squads`, `pi-squads` skill, `bin/`, `src/`, and `catalog/`):
 ```sh
 node /path/to/pi-squads/bin/pi-squads.mjs install-agy
 ```
@@ -31,21 +33,27 @@ This installs to `~/.gemini/config/plugins/pi-squads` by default (use `--target 
 npm install -g /path/to/pi-squads
 ```
 
-## Quick CLI usage
+## Quick Usage
 
 ```sh
-# 1. Inspect bundled experts & formations
+# Open the interactive 4-tab Captain's View (Squads, Experts, Windows, Guide)
+pi-squads
+
+# Or view any single card non-interactively (works great in chat or scripts)
+pi-squads admin squads
+pi-squads admin experts
+pi-squads admin windows
+pi-squads guide
+
+# Inspect or add experts & presets
 pi-squads experts
+pi-squads expert backend-engineer
+pi-squads create-expert data-analyst --title "Data Analyst" --runtime pi --summary "SQL, metrics, cohort checks"
 pi-squads formations
 
-# 2. Prepare a squad for your current working folder
-pi-squads prepare checkout backend-engineer product-designer --goal "Redesign checkout flow" --json
-
-# 3. Your Main session (Pi or Antigravity) spawns each window via pi-comms,
-#    then binds each returned exact peer UUID:
-pi-squads bind checkout --role backend --peer-id <uuid> --json
-
-# 4. Park at end of day, regroup days later:
+# Squad lifecycle (run by Main alongside pi-comms comms_windows)
+pi-squads prepare checkout backend:backend-engineer designer:product-designer --goal "Redesign checkout flow" --json
+pi-squads bind checkout backend=<uuid1> designer=<uuid2> --json
 pi-squads park checkout --note "API audit complete" --json
 pi-squads regroup checkout --focus "Build promo-code endpoint" --json
 ```

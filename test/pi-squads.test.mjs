@@ -386,3 +386,228 @@ test('Round 2 regressions: re-prepare preserves data, retired UUID reuse never s
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Phase 3: Captain 4-tab Admin View, Guide, custom experts, window enrichment, and Pi /squads extension', async () => {
+  const { root, home, wsA } = makeTempEnv();
+  const prevCommsBin = process.env.PI_COMMS_BIN;
+  const prevSquadsHome = process.env.PI_SQUADS_HOME;
+  try {
+    const uBackend = '11111111-1111-4111-8111-111111111111';
+    const uDesigner = '22222222-2222-4222-8222-222222222222';
+    const uSolo = '33333333-3333-4333-8333-333333333333';
+    const uSoloDup = '44444444-4444-4444-8444-444444444444';
+
+    await execCli(
+      ['prepare', 'checkout', 'backend:backend-engineer', 'designer:product-designer', '--goal=Redesign checkout flow', `--cwd=${wsA}`, '--json'],
+      home
+    );
+    const bindRes = await execCli(
+      ['bind', 'checkout', `backend=${uBackend}`, `designer=${uDesigner}`, `--cwd=${wsA}`, '--json'],
+      home
+    );
+    assert.equal(bindRes.code, 0, bindRes.stdout || bindRes.stderr);
+
+    // Fake pi-comms CLI to test live window enrichment, duplicate-name UUID disambiguation, and wake/stop actions
+    const fakeComms = path.join(root, 'fake-pi-comms.mjs');
+    const callsLog = path.join(root, 'comms-calls.jsonl');
+    fs.writeFileSync(
+      fakeComms,
+      `import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(args) + '\\n');
+if (process.env.FAKE_COMMS_FAIL === '1') {
+  console.log(JSON.stringify({ ok: false, error: { code: 'BROKER_DOWN', message: 'BROKER_DOWN: simulated error' } }));
+  process.exit(1);
+}
+if (args[0] === 'windows' && args[1] === 'list') {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'listed',
+    brokerOnline: true,
+    peers: [
+      { id: ${JSON.stringify(uBackend)}, name: 'checkout.backend', runtime: 'pi', cwd: ${JSON.stringify(wsA)}, status: 'online', managed: true },
+      { id: ${JSON.stringify(uDesigner)}, name: 'checkout.designer', runtime: 'agy', cwd: ${JSON.stringify(wsA)}, status: 'offline', managed: false },
+      { id: ${JSON.stringify(uSolo)}, name: 'quick-helper', runtime: 'pi', cwd: ${JSON.stringify(wsA)}, status: 'online', managed: true },
+      { id: ${JSON.stringify(uSoloDup)}, name: 'quick-helper', runtime: 'pi', cwd: ${JSON.stringify(wsA)}, status: 'online', managed: true }
+    ]
+  }));
+} else if (args[0] === 'windows' && (args[1] === 'wake' || args[1] === 'stop')) {
+  console.log(JSON.stringify({ ok: true, action: args[1] === 'wake' ? 'woken' : 'stopped' }));
+} else {
+  process.exit(1);
+}
+`,
+      'utf8'
+    );
+
+    process.env.PI_COMMS_BIN = fakeComms;
+    process.env.PI_SQUADS_HOME = home;
+
+    // 1. All 4 Captain's View cards render cleanly
+    const allView = await execCli(['admin', 'all', `--cwd=${wsA}`], home);
+    assert.equal(allView.code, 0);
+    assert.match(allView.stdout, /CAPTAIN'S VIEW/);
+    assert.match(allView.stdout, /checkout/);
+    assert.match(allView.stdout, /Redesign checkout flow/);
+    assert.match(allView.stdout, /AVAILABLE EXPERTS/);
+    assert.match(allView.stdout, /READY-MADE TEAM PRESETS/);
+    assert.match(allView.stdout, /Squad: checkout/);
+    assert.match(allView.stdout, /Solo teammate/);
+    assert.match(allView.stdout, /KEY TERMS \(plain English\)/);
+    assert.match(allView.stdout, /TRY YOUR FIRST TEAM IN 3 STEPS/);
+
+    // 2. JSON snapshot includes live reconciled seats & enriched windows
+    const snapRes = await execCli(['admin', 'squads', `--cwd=${wsA}`, '--json'], home);
+    assert.equal(snapRes.code, 0);
+    const snap = JSON.parse(snapRes.stdout);
+    assert.equal(snap.ok, true);
+    const checkout = snap.squads.find((s) => s.name === 'checkout');
+    assert.equal(checkout.goal, 'Redesign checkout flow');
+    assert.equal(checkout.seats.find((s) => s.role === 'backend').liveStatus, 'online');
+    assert.equal(checkout.seats.find((s) => s.role === 'designer').liveStatus, 'offline');
+    assert.equal(snap.windows.items.find((w) => w.id === uBackend).squad, 'checkout');
+    assert.equal(snap.windows.items.find((w) => w.id === uSolo).squad, null);
+
+    // 3. Guide command & custom expert creation / inspection
+    const guideRes = await execCli(['guide', `--cwd=${wsA}`], home);
+    assert.equal(guideRes.code, 0);
+    assert.match(guideRes.stdout, /Shared Goal/);
+
+    const createdExp = await execCli(
+      ['create-expert', 'data-analyst', '--title=Data Analyst', '--runtime=pi', '--summary=SQL and metrics', `--cwd=${wsA}`, '--json'],
+      home
+    );
+    assert.equal(createdExp.code, 0);
+    assert.equal(JSON.parse(createdExp.stdout).expert.id, 'data-analyst');
+
+    const dupExp = await execCli(['create-expert', 'data-analyst', `--cwd=${wsA}`, '--json'], home);
+    assert.equal(dupExp.code, 1);
+    assert.match(dupExp.stdout, /already exists/);
+
+    const readExp = await execCli(['expert', 'data-analyst', `--cwd=${wsA}`], home);
+    assert.equal(readExp.code, 0);
+    assert.match(readExp.stdout, /Data Analyst \(data-analyst\) \[Pi\]/);
+
+    // 4. install-agy bundles the /pi-squads:squads Captain's View skill too
+    const pluginDest = path.join(root, 'agy-plugin');
+    const inst = await execCli(['install-agy', `--target=${pluginDest}`, '--json'], home);
+    assert.equal(inst.code, 0);
+    assert.equal(fs.existsSync(path.join(pluginDest, 'skills', 'squads', 'SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(pluginDest, 'skills', 'pi-squads', 'SKILL.md')), true);
+    const agySkill = fs.readFileSync(path.join(pluginDest, 'skills', 'pi-squads', 'SKILL.md'), 'utf8');
+    assert.match(agySkill, /comms_windows/);
+    assert.match(agySkill, /structuredContent\.data\.peer\.id/);
+
+    // 5. Pi /squads extension registers completions, opens tabs, and runs window close/wake
+    const { default: piSquadsExt } = await import('../extensions/pi-squads.mjs');
+    const commands = new Map();
+    piSquadsExt({ registerCommand: (name, def) => commands.set(name, def) });
+    const squadsCmd = commands.get('squads');
+    assert.ok(squadsCmd, '/squads command must be registered');
+    const comp = squadsCmd.getArgumentCompletions('w');
+    assert.ok(Array.isArray(comp) && comp.some((c) => c.value === 'windows'));
+
+    const notices = [];
+    await squadsCmd.handler('guide', {
+      cwd: wsA,
+      hasUI: true,
+      ui: { notify: (msg) => notices.push(msg), select: async () => null, input: async () => null },
+    });
+    assert.match(notices.at(-1), /KEY TERMS \(plain English\)/);
+
+    // Interactive /squads windows -> pick SECOND duplicate-named quick-helper -> closes exact uSoloDup
+    let selectStep = 0;
+    await squadsCmd.handler('windows', {
+      cwd: wsA,
+      hasUI: true,
+      ui: {
+        notify: (msg) => notices.push(msg),
+        select: async (_title, items) => {
+          selectStep += 1;
+          if (selectStep === 1) return items.find((i) => i.includes(uSoloDup));
+          return 'Close window';
+        },
+        input: async () => null,
+      },
+    });
+    assert.match(notices.at(-1), /Closed quick-helper/);
+
+    // Interactive /squads windows -> pick saved-offline designer -> Wake window
+    selectStep = 0;
+    await squadsCmd.handler('windows', {
+      cwd: wsA,
+      hasUI: true,
+      ui: {
+        notify: (msg) => notices.push(msg),
+        select: async (_title, items) => {
+          selectStep += 1;
+          if (selectStep === 1) return items.find((i) => i.includes(uDesigner));
+          return 'Wake window';
+        },
+        input: async () => null,
+      },
+    });
+    assert.match(notices.at(-1), /Woke checkout\.designer/);
+
+    const loggedCalls = fs.readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(loggedCalls.some((c) => c[0] === 'windows' && c[1] === 'stop' && c.includes(`--target=${uSoloDup}`)));
+    assert.ok(!loggedCalls.some((c) => c[0] === 'windows' && c[1] === 'stop' && c.includes(`--target=${uSolo}`)));
+    assert.ok(loggedCalls.some((c) => c[0] === 'windows' && c[1] === 'wake' && c.includes(`--target=${uDesigner}`)));
+
+    // Esc (undefined) on summary prompt cancels custom expert creation cleanly
+    let inputStep = 0;
+    await squadsCmd.handler('experts', {
+      cwd: wsA,
+      hasUI: true,
+      ui: {
+        notify: (msg) => notices.push(msg),
+        select: async (_title, items) => (items.includes('Pi') ? 'Pi' : '+ Create a new custom expert'),
+        input: async () => {
+          inputStep += 1;
+          if (inputStep === 1) return 'cancelled-expert';
+          if (inputStep === 2) return 'Cancelled Expert';
+          return undefined;
+        },
+      },
+    });
+    assert.equal(fs.existsSync(path.join(home, 'experts', 'cancelled-expert.md')), false);
+
+    // Embedded quotes/backslashes round-trip cleanly & missing-value/scoped-runtime flags fail
+    const quotedExp = await execCli(
+      ['create-expert', 'quote-expert', '--title=Quote "Pro" \\ Expert', '--summary=Handles "quotes" & \\paths', `--cwd=${wsA}`, '--json'],
+      home
+    );
+    assert.equal(quotedExp.code, 0);
+    const parsedQuoted = JSON.parse(quotedExp.stdout).expert;
+    assert.equal(parsedQuoted.title, 'Quote "Pro" \\ Expert');
+    assert.equal(parsedQuoted.summary, 'Handles "quotes" & \\paths');
+
+    const badFlag = await execCli(['create-expert', 'bad-flag', '--title', '--workspace', `--cwd=${wsA}`, '--json'], home);
+    assert.equal(badFlag.code, 1);
+    assert.match(badFlag.stdout, /Missing value for --title/);
+
+    const scopedRt = await execCli(['create-expert', 'bad-rt', '--runtime=role=agy', `--cwd=${wsA}`, '--json'], home);
+    assert.equal(scopedRt.code, 1);
+    assert.match(JSON.parse(scopedRt.stdout).error.message, /without "role="/);
+
+    // Failed pi-comms list surfaces error & marks bound seats unknown instead of offline
+    process.env.FAKE_COMMS_FAIL = '1';
+    try {
+      const failSnapRes = await execCli(['admin', 'all', `--cwd=${wsA}`, '--json'], home);
+      assert.equal(failSnapRes.code, 0);
+      const failSnap = JSON.parse(failSnapRes.stdout);
+      assert.match(failSnap.windows.error, /BROKER_DOWN/);
+      assert.equal(failSnap.squads.find((s) => s.name === 'checkout').seats[0].liveStatus, 'unknown');
+      const failCard = await execCli(['admin', 'windows', `--cwd=${wsA}`], home);
+      assert.match(failCard.stdout, /Could not read live windows/);
+    } finally {
+      delete process.env.FAKE_COMMS_FAIL;
+    }
+  } finally {
+    if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
+    else process.env.PI_COMMS_BIN = prevCommsBin;
+    if (prevSquadsHome === undefined) delete process.env.PI_SQUADS_HOME;
+    else process.env.PI_SQUADS_HOME = prevSquadsHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

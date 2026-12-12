@@ -1,0 +1,663 @@
+import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { listExperts } from './experts.mjs';
+import { listFormations } from './formations.mjs';
+import { canonicalizeWorkspace, getSquadsHome } from './paths.mjs';
+import { listSquads } from './squad-store.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const CARD_WIDTH = 70;
+const INNER_WIDTH = CARD_WIDTH - 4;
+
+export const GUIDE_DATA = {
+  terms: [
+    {
+      term: 'Main',
+      meaning: 'The chat you are talking to right now (your HQ in Pi or Antigravity).',
+    },
+    {
+      term: 'Window',
+      meaning: 'A live teammate in its own visible terminal. Click in anytime to steer it directly.',
+    },
+    {
+      term: 'Expert',
+      meaning: 'A reusable specialist profile (Backend, Designer, DevOps, Reviewer, or your own).',
+    },
+    {
+      term: 'Squad',
+      meaning: 'A named team for one project with private shared memory (never clutters Git).',
+    },
+    {
+      term: 'Shared Goal',
+      meaning: 'One team summary page that only Main updates, so teammates never overwrite each other.',
+    },
+    {
+      term: 'Park',
+      meaning: 'Save the team\'s decisions and close all its windows cleanly at end of day.',
+    },
+    {
+      term: 'Regroup',
+      meaning: 'Reopen those exact saved windows days later with their memory and approvals intact.',
+    },
+    {
+      term: 'Approval',
+      meaning: 'Permission to talk. Brand-new windows Main opens are ready automatically; older ones ask first.',
+    },
+  ],
+  quickStart: [
+    'Say to Main: "Assemble a squad called demo with a Product Designer and Backend Engineer."',
+    'Say to Main: "Have Designer sketch the flow and Backend audit the API in parallel."',
+    'End of day: "Park demo" — then days later: "Regroup demo; today we build promo codes."',
+  ],
+  cheatSheet: [
+    { goal: 'Open this Captain\'s View', say: '"Show my squads, experts, and guide"', shortcut: '/squads (Pi) · pi-squads' },
+    { goal: 'Start a named team', say: '"Assemble squad checkout with Designer + Backend"', shortcut: 'pi-squads prepare ...' },
+    { goal: 'Open one quick helper', say: '"Open a Pi reviewer in this folder"', shortcut: 'pi-comms windows spawn' },
+    { goal: 'Send parallel work', say: '"Have Designer sketch X and Backend audit Y"', shortcut: '(Main stays free to chat)' },
+    { goal: 'Steer one teammate', say: 'Click their terminal window and type directly', shortcut: '(They update Main)' },
+    { goal: 'Wrap up for the day', say: '"Park checkout"', shortcut: 'pi-squads park checkout' },
+    { goal: 'Pick up days later', say: '"Regroup checkout — focus on promo codes"', shortcut: 'pi-squads regroup checkout' },
+    { goal: 'Swap or retire a role', say: '"Retire Designer from checkout and add DevOps"', shortcut: 'pi-squads add / retire' },
+  ],
+};
+
+function runtimeLabel(rt) {
+  if (rt === 'pi') return 'Pi';
+  if (rt === 'agy') return 'Antigravity';
+  return rt || 'Peer';
+}
+
+function truncate(text, maxLen) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (s.length <= maxLen) return s;
+  if (maxLen <= 1) return s.slice(0, maxLen);
+  return `${s.slice(0, maxLen - 1)}…`;
+}
+
+function wrapLines(text, maxLen) {
+  const words = String(text ?? '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  if (words.length === 0) return [''];
+  const lines = [];
+  let current = '';
+  for (const word of words) {
+    if (!current) {
+      current = word.length > maxLen ? truncate(word, maxLen) : word;
+    } else if (current.length + 1 + word.length <= maxLen) {
+      current = `${current} ${word}`;
+    } else {
+      lines.push(current);
+      current = word.length > maxLen ? truncate(word, maxLen) : word;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+function boxLine(text = '') {
+  const singleLine = String(text ?? '').replace(/[\r\n\t]+/g, ' ');
+  const clean =
+    singleLine.length <= INNER_WIDTH ? singleLine : `${singleLine.slice(0, INNER_WIDTH - 1)}…`;
+  return `│ ${clean.padEnd(INNER_WIDTH)} │`;
+}
+
+function boxTop() {
+  return `┌${'─'.repeat(CARD_WIDTH - 2)}┐`;
+}
+
+function boxSep() {
+  return `├${'─'.repeat(CARD_WIDTH - 2)}┤`;
+}
+
+function boxBottom() {
+  return `└${'─'.repeat(CARD_WIDTH - 2)}┘`;
+}
+
+function tabHeader(activeTab) {
+  const tabs = [
+    ['squads', '1 Squads'],
+    ['experts', '2 Experts'],
+    ['windows', '3 Windows'],
+    ['guide', '4 Guide'],
+  ];
+  const bar = tabs.map(([key, label]) => (key === activeTab ? `[${label}]` : ` ${label} `)).join(' ');
+  return `CAPTAIN'S VIEW  ${bar}`;
+}
+
+export function resolvePiCommsBin(env = process.env) {
+  const explicit = env.PI_COMMS_BIN?.trim();
+  if (explicit && fs.existsSync(explicit)) return explicit;
+
+  const binName = process.platform === 'win32' ? 'pi-comms.cmd' : 'pi-comms';
+  const envPath = env.PATH || '';
+  for (const dir of envPath.split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, binName);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  const fallbacks = [
+    path.join(home, '.local', 'bin', binName),
+    path.join(home, '.pi', 'agent', 'npm', 'node_modules', '.bin', binName),
+    path.join(home, '.pi', 'agent', 'npm', 'node_modules', 'pi-comms', 'dist', 'antigravity', 'pi-comms.js'),
+  ];
+  for (const candidate of fallbacks) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function buildCommsSpawnSpec(binPath, args, env = process.env) {
+  const isJs = /\.(?:mjs|js|cjs)$/i.test(binPath);
+  if (isJs) {
+    return { cmd: process.execPath, argv: [binPath, ...args], opts: { env, encoding: 'utf8', windowsHide: true } };
+  }
+  if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(binPath)) {
+    const comspec = env.ComSpec?.trim() || 'cmd.exe';
+    const quoted = [binPath, ...args].map((a) => `"${String(a).replace(/"/g, '\\"')}"`).join(' ');
+    return {
+      cmd: comspec,
+      argv: ['/d', '/s', '/c', `"${quoted}"`],
+      opts: { env, encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true },
+    };
+  }
+  return { cmd: binPath, argv: args, opts: { env, encoding: 'utf8', windowsHide: true } };
+}
+
+function parseCommsCliError(err) {
+  const stdout = typeof err?.stdout === 'string' ? err.stdout.trim() : '';
+  if (stdout) {
+    try {
+      const parsed = JSON.parse(stdout);
+      if (parsed?.error?.message) return parsed.error.message;
+    } catch {
+      // Fall through to stderr / error message
+    }
+  }
+  const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
+  return stderr || (err instanceof Error ? err.message : String(err));
+}
+
+function execPiCommsSync(binPath, args, env = process.env, timeoutMs = 10_000) {
+  const spec = buildCommsSpawnSpec(binPath, args, env);
+  return execFileSync(spec.cmd, spec.argv, {
+    ...spec.opts,
+    timeout: timeoutMs,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+async function execPiCommsAsync(binPath, args, env = process.env, timeoutMs = 75_000) {
+  const spec = buildCommsSpawnSpec(binPath, args, env);
+  const { stdout } = await execFileAsync(spec.cmd, spec.argv, {
+    ...spec.opts,
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return stdout;
+}
+
+function parseWindowsListOutput(raw) {
+  const parsed = JSON.parse(raw);
+  if (!parsed || parsed.ok !== true) {
+    return {
+      available: true,
+      brokerOnline: false,
+      peers: [],
+      error: parsed?.error?.message || 'Unable to list windows',
+    };
+  }
+  return {
+    available: true,
+    brokerOnline: Boolean(parsed.brokerOnline),
+    peers: Array.isArray(parsed.peers) ? parsed.peers : [],
+    error: null,
+  };
+}
+
+export function queryCommsWindows(env = process.env) {
+  const bin = resolvePiCommsBin(env);
+  if (!bin) {
+    return { available: false, brokerOnline: false, peers: [], error: 'pi-comms CLI not found' };
+  }
+  try {
+    return parseWindowsListOutput(execPiCommsSync(bin, ['windows', 'list', '--json'], env, 10_000));
+  } catch (err) {
+    return {
+      available: true,
+      brokerOnline: false,
+      peers: [],
+      error: parseCommsCliError(err),
+    };
+  }
+}
+
+export async function queryCommsWindowsAsync(env = process.env) {
+  const bin = resolvePiCommsBin(env);
+  if (!bin) {
+    return { available: false, brokerOnline: false, peers: [], error: 'pi-comms CLI not found' };
+  }
+  try {
+    const raw = await execPiCommsAsync(bin, ['windows', 'list', '--json'], env, 15_000);
+    return parseWindowsListOutput(raw);
+  } catch (err) {
+    return {
+      available: true,
+      brokerOnline: false,
+      peers: [],
+      error: parseCommsCliError(err),
+    };
+  }
+}
+
+export async function runCommsWindowAction(action, target, runtime, env = process.env) {
+  if (action !== 'wake' && action !== 'stop') {
+    throw new Error(`Unsupported Captain's View window action "${action}". Use Main to spawn new windows.`);
+  }
+  const bin = resolvePiCommsBin(env);
+  if (!bin) {
+    throw new Error('pi-comms CLI not found. Install pi-comms (>= 0.6.0) first.');
+  }
+  const args = ['windows', action, `--target=${target}`, ...(runtime ? [`--runtime=${runtime}`] : []), '--json'];
+  try {
+    const raw = await execPiCommsAsync(bin, args, env, 75_000);
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.ok !== true) {
+      throw new Error(parsed?.error?.message || `pi-comms windows ${action} failed`);
+    }
+    return parsed;
+  } catch (err) {
+    throw new Error(parseCommsCliError(err));
+  }
+}
+
+function readGoalFromCharter(charterPath) {
+  if (!charterPath || !fs.existsSync(charterPath)) return '';
+  try {
+    const raw = fs.readFileSync(charterPath, 'utf8').replace(/\r\n/g, '\n');
+    const match = /^##\s+Goal\s*\n+([^\n]+)/m.exec(raw);
+    if (!match) return '';
+    const line = match[1].trim();
+    if (line.startsWith('_Describe the shared mission')) return '';
+    return line;
+  } catch {
+    return '';
+  }
+}
+
+function loadDetailedSquads({ cwd, all }) {
+  const summaries = listSquads({ cwd, all });
+  const detailed = [];
+  for (const item of summaries) {
+    const manifestPath = path.join(item.squadDir, 'squad.json');
+    let manifest = null;
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    } catch {
+      manifest = null;
+    }
+    const seats = Array.isArray(manifest?.seats) ? manifest.seats : [];
+    const charterPath = manifest?.charter || path.join(item.squadDir, 'CHARTER.md');
+    detailed.push({
+      ...item,
+      charter: charterPath,
+      goal: readGoalFromCharter(charterPath),
+      seats,
+    });
+  }
+  return detailed;
+}
+
+function assembleSnapshot({ cwd, all, windowsInfo }) {
+  const canonicalCwd = canonicalizeWorkspace(cwd);
+  const squads = loadDetailedSquads({ cwd: canonicalCwd, all });
+  const allSquads = all ? squads : loadDetailedSquads({ cwd: canonicalCwd, all: true });
+  const experts = listExperts(canonicalCwd);
+  const formations = listFormations(canonicalCwd);
+
+  const windowById = new Map(windowsInfo.peers.map((p) => [p.id, p]));
+  const discoveryFailed = Boolean(windowsInfo.error);
+  const seatOwnerByPeerId = new Map();
+  for (const sq of allSquads) {
+    for (const seat of sq.seats) {
+      if (seat.peerId && seat.state !== 'retired') {
+        seatOwnerByPeerId.set(seat.peerId, { squad: sq.name, role: seat.role });
+      }
+    }
+  }
+
+  const enrichedSquads = squads.map((sq) => ({
+    ...sq,
+    seats: sq.seats.map((seat) => {
+      const live = seat.peerId ? windowById.get(seat.peerId) : undefined;
+      return {
+        ...seat,
+        liveStatus: live?.status || (!seat.peerId ? 'unbound' : discoveryFailed ? 'unknown' : 'offline'),
+        liveManaged: Boolean(live?.managed),
+      };
+    }),
+  }));
+
+  const enrichedWindows = windowsInfo.peers.map((w) => {
+    const owner = seatOwnerByPeerId.get(w.id);
+    return {
+      ...w,
+      squad: owner?.squad || null,
+      role: owner?.role || null,
+    };
+  });
+
+  return {
+    workspace: canonicalCwd,
+    projectName: path.basename(canonicalCwd) || canonicalCwd,
+    allProjects: Boolean(all),
+    squadsHome: getSquadsHome(),
+    squads: enrichedSquads,
+    experts: experts.map(({ body, ...meta }) => meta),
+    formations,
+    windows: {
+      available: windowsInfo.available,
+      brokerOnline: windowsInfo.brokerOnline,
+      error: windowsInfo.error || null,
+      items: enrichedWindows,
+    },
+    guide: GUIDE_DATA,
+  };
+}
+
+export function buildAdminSnapshot({ cwd = process.cwd(), all = false, env = process.env } = {}) {
+  return assembleSnapshot({ cwd, all, windowsInfo: queryCommsWindows(env) });
+}
+
+export async function buildAdminSnapshotAsync({ cwd = process.cwd(), all = false, env = process.env } = {}) {
+  const windowsInfo = await queryCommsWindowsAsync(env);
+  return assembleSnapshot({ cwd, all, windowsInfo });
+}
+
+export function renderSquadsTab(snapshot, { interactive = false } = {}) {
+  const lines = [
+    boxTop(),
+    boxLine(tabHeader('squads')),
+    boxLine(
+      snapshot.allProjects
+        ? 'Scope: All projects'
+        : `Project: ${snapshot.projectName}${interactive ? '  (press [a] for all projects)' : ''}`
+    ),
+    boxSep(),
+  ];
+
+  if (snapshot.squads.length === 0) {
+    lines.push(boxLine('No squads yet in this project.'));
+    lines.push(boxLine(''));
+    lines.push(boxLine('Say to Main:'));
+    lines.push(boxLine('  "Assemble a squad called demo with Designer and Backend"'));
+  } else {
+    snapshot.squads.forEach((sq, idx) => {
+      const liveCount = sq.seats.filter((s) => s.state !== 'retired' && s.liveStatus === 'online').length;
+      const activeSeats = sq.seats.filter((s) => s.state !== 'retired');
+      const dot = sq.status === 'active' || liveCount > 0 ? '●' : '○';
+      const statusLabel =
+        sq.status === 'active'
+          ? `Active · ${liveCount}/${activeSeats.length} online`
+          : sq.status === 'parked'
+            ? `Parked · ${activeSeats.length} saved`
+            : sq.status === 'retired'
+              ? 'Retired'
+              : `Draft · ${activeSeats.length} seats`;
+      lines.push(boxLine(`${dot} ${sq.name}  (${statusLabel})`));
+      if (snapshot.allProjects) {
+        lines.push(boxLine(`  Folder: ${sq.workspace}`));
+      }
+      if (sq.goal) {
+        lines.push(boxLine(`  Goal: ${sq.goal}`));
+      }
+      activeSeats.forEach((seat, seatIdx) => {
+        const branch = seatIdx === activeSeats.length - 1 ? '└─' : '├─';
+        const app = `[${runtimeLabel(seat.runtime)}]`.padEnd(13);
+        const stateText =
+          seat.liveStatus === 'online'
+            ? '● Online'
+            : seat.liveStatus === 'unknown'
+              ? '? Status unknown'
+              : seat.peerId
+                ? '○ Saved offline'
+                : '· Waiting to open';
+        lines.push(boxLine(`  ${branch} ${seat.role.padEnd(11)} ${app} ${stateText}`));
+      });
+      if (idx < snapshot.squads.length - 1) lines.push(boxLine(''));
+    });
+  }
+
+  lines.push(boxSep());
+  lines.push(
+    boxLine(
+      interactive
+        ? '[1-4] Switch tab   [a] All/Current   [r] Refresh   [q] Quit'
+        : 'Tip: pi-squads admin experts | windows | guide'
+    )
+  );
+  lines.push(boxBottom());
+  return lines.join('\n');
+}
+
+export function renderExpertsTab(snapshot, { interactive = false } = {}) {
+  const lines = [boxTop(), boxLine(tabHeader('experts')), boxSep(), boxLine('AVAILABLE EXPERTS')];
+
+  if (snapshot.experts.length === 0) {
+    lines.push(boxLine('  (none found)'));
+  } else {
+    for (const exp of snapshot.experts) {
+      const app = `[${runtimeLabel(exp.runtime)}]`.padEnd(13);
+      const tag = exp.source === 'bundled' ? '' : ` (${exp.source})`;
+      const desc = exp.summary || exp.title;
+      lines.push(boxLine(`  ${exp.id.padEnd(18)} ${app} ${desc}${tag}`));
+    }
+  }
+
+  lines.push(boxLine(''));
+  lines.push(boxLine('READY-MADE TEAM PRESETS'));
+  if (snapshot.formations.length === 0) {
+    lines.push(boxLine('  (none found)'));
+  } else {
+    for (const form of snapshot.formations) {
+      const members = form.seats.map((s) => s.role).join(' + ');
+      lines.push(boxLine(`  ${form.name.padEnd(16)} ${members}`));
+    }
+  }
+
+  lines.push(boxSep());
+  lines.push(
+    boxLine(
+      interactive
+        ? '[1-4] Switch tab   [r] Refresh   [q] Quit'
+        : 'Read one brief: pi-squads expert <id> · Add: create-expert'
+    )
+  );
+  lines.push(boxBottom());
+  return lines.join('\n');
+}
+
+export function renderWindowsTab(snapshot, { interactive = false } = {}) {
+  const lines = [boxTop(), boxLine(tabHeader('windows')), boxSep()];
+
+  if (!snapshot.windows.available) {
+    lines.push(boxLine('pi-comms was not found on this machine yet.'));
+    lines.push(boxLine('Install pi-comms (>= 0.6.0) to see and control windows here.'));
+  } else if (snapshot.windows.error) {
+    lines.push(boxLine('Could not read live windows from pi-comms:'));
+    for (const errLine of wrapLines(snapshot.windows.error, INNER_WIDTH - 2)) {
+      lines.push(boxLine(`  ${errLine}`));
+    }
+  } else if (snapshot.windows.items.length === 0) {
+    lines.push(
+      boxLine(
+        `No windows open or saved (${snapshot.windows.brokerOnline ? 'connected' : 'none running yet'}).`
+      )
+    );
+    lines.push(boxLine('Ask Main to assemble a squad or open a teammate window.'));
+  } else {
+    const online = snapshot.windows.items.filter((w) => w.status === 'online');
+    const offline = snapshot.windows.items.filter((w) => w.status !== 'online');
+
+    lines.push(boxLine(`OPEN NOW (${online.length})`));
+    if (online.length === 0) {
+      lines.push(boxLine('  (none open right now)'));
+    } else {
+      for (const w of online) {
+        const label = (w.name || w.id.slice(0, 8)).padEnd(20);
+        const app = `[${runtimeLabel(w.runtime)}]`.padEnd(13);
+        const owner = w.squad ? `Squad: ${w.squad}` : w.managed ? 'Solo teammate' : 'External';
+        lines.push(boxLine(`  ● ${label} ${app} ${owner}`));
+      }
+    }
+
+    lines.push(boxLine(''));
+    lines.push(boxLine(`SAVED OFFLINE (${offline.length}) — reopen with memory intact`));
+    if (offline.length === 0) {
+      lines.push(boxLine('  (none saved offline)'));
+    } else {
+      for (const w of offline) {
+        const label = (w.name || w.id.slice(0, 8)).padEnd(20);
+        const app = `[${runtimeLabel(w.runtime)}]`.padEnd(13);
+        const owner = w.squad ? `Squad: ${w.squad}` : 'Solo saved';
+        lines.push(boxLine(`  ○ ${label} ${app} ${owner}`));
+      }
+    }
+  }
+
+  lines.push(boxSep());
+  lines.push(
+    boxLine(
+      interactive
+        ? '[1-4] Switch tab   [r] Refresh   [q] Quit'
+        : 'Wake or close anytime: pi-comms windows wake|stop <name>'
+    )
+  );
+  lines.push(boxBottom());
+  return lines.join('\n');
+}
+
+export function renderGuideTab(_snapshot, { interactive = false } = {}) {
+  const lines = [boxTop(), boxLine(tabHeader('guide')), boxSep(), boxLine('KEY TERMS (plain English)')];
+
+  for (const item of GUIDE_DATA.terms) {
+    const wrapped = wrapLines(item.meaning, INNER_WIDTH - 14);
+    lines.push(boxLine(`  ${item.term.padEnd(11)} ${wrapped[0]}`));
+    for (const extra of wrapped.slice(1)) {
+      lines.push(boxLine(`  ${''.padEnd(11)} ${extra}`));
+    }
+  }
+
+  lines.push(boxLine(''));
+  lines.push(boxLine('TRY YOUR FIRST TEAM IN 3 STEPS'));
+  GUIDE_DATA.quickStart.forEach((step, i) => {
+    const wrapped = wrapLines(step, INNER_WIDTH - 5);
+    lines.push(boxLine(`  ${i + 1}. ${wrapped[0]}`));
+    for (const extra of wrapped.slice(1)) {
+      lines.push(boxLine(`     ${extra}`));
+    }
+  });
+
+  lines.push(boxLine(''));
+  lines.push(boxLine('WHAT YOU CAN DO & HOW'));
+  for (const row of GUIDE_DATA.cheatSheet) {
+    const wrapped = wrapLines(`${row.goal}: ${row.say}`, INNER_WIDTH - 4);
+    lines.push(boxLine(`  • ${wrapped[0]}`));
+    for (const extra of wrapped.slice(1)) {
+      lines.push(boxLine(`    ${extra}`));
+    }
+  }
+
+  lines.push(boxSep());
+  lines.push(
+    boxLine(
+      interactive
+        ? '[1-4] Switch tab   [q] Quit'
+        : 'Open anytime: /squads (in Pi) or pi-squads (in terminal)'
+    )
+  );
+  lines.push(boxBottom());
+  return lines.join('\n');
+}
+
+export function renderAdminView(snapshot, tab = 'squads', opts = {}) {
+  const normalized = String(tab || 'squads').toLowerCase();
+  if (normalized === 'all') {
+    return [
+      renderSquadsTab(snapshot, opts),
+      renderExpertsTab(snapshot, opts),
+      renderWindowsTab(snapshot, opts),
+      renderGuideTab(snapshot, opts),
+    ].join('\n\n');
+  }
+  if (normalized === 'experts' || normalized === 'formations' || normalized === '2') {
+    return renderExpertsTab(snapshot, opts);
+  }
+  if (normalized === 'windows' || normalized === 'window' || normalized === '3') {
+    return renderWindowsTab(snapshot, opts);
+  }
+  if (normalized === 'guide' || normalized === 'help' || normalized === 'tutorial' || normalized === '4') {
+    return renderGuideTab(snapshot, opts);
+  }
+  return renderSquadsTab(snapshot, opts);
+}
+
+export async function runInteractiveAdmin({ cwd = process.cwd(), all = false, initialTab = 'squads' } = {}) {
+  const tabs = ['squads', 'experts', 'windows', 'guide'];
+  let activeIdx = Math.max(0, tabs.indexOf(initialTab));
+  let showAll = Boolean(all);
+  let snapshot = buildAdminSnapshot({ cwd, all: showAll });
+
+  const render = () => {
+    process.stdout.write('\x1b[2J\x1b[H');
+    process.stdout.write(`${renderAdminView(snapshot, tabs[activeIdx], { interactive: true })}\n`);
+  };
+
+  render();
+
+  return new Promise((resolveDone) => {
+    const stdin = process.stdin;
+    const wasRaw = stdin.isRaw;
+    if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
+      stdin.setRawMode(true);
+    }
+    stdin.resume();
+    stdin.setEncoding('utf8');
+
+    const cleanup = () => {
+      stdin.off('data', onData);
+      if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
+        stdin.setRawMode(Boolean(wasRaw));
+      }
+      stdin.pause();
+      resolveDone(0);
+    };
+
+    const onData = (key) => {
+      if (key === 'q' || key === 'Q' || key === '\u0003' || key === '\u001b') {
+        cleanup();
+        return;
+      }
+      if (key === '1') activeIdx = 0;
+      else if (key === '2') activeIdx = 1;
+      else if (key === '3') activeIdx = 2;
+      else if (key === '4') activeIdx = 3;
+      else if (key === '\t' || key === 'l' || key === '\u001b[C') activeIdx = (activeIdx + 1) % tabs.length;
+      else if (key === 'h' || key === '\u001b[D') activeIdx = (activeIdx + tabs.length - 1) % tabs.length;
+      else if (key === 'a' || key === 'A') {
+        showAll = !showAll;
+        snapshot = buildAdminSnapshot({ cwd, all: showAll });
+      } else if (key === 'r' || key === 'R') {
+        snapshot = buildAdminSnapshot({ cwd, all: showAll });
+      } else {
+        return;
+      }
+      render();
+    };
+
+    stdin.on('data', onData);
+  });
+}

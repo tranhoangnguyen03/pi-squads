@@ -20,12 +20,16 @@
     "pi-squads": "./bin/pi-squads.mjs"
   },
   "pi": {
+    "extensions": [
+      "./extensions/pi-squads.mjs"
+    ],
     "skills": [
       "./skills"
     ]
   },
   "files": [
     "bin",
+    "extensions",
     "src",
     "catalog",
     "skills",

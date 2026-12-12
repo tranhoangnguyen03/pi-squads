@@ -2,8 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { listExperts } from './experts.mjs';
+import { createExpert, listExperts, resolveExpert } from './experts.mjs';
 import { listFormations } from './formations.mjs';
+import {
+  buildAdminSnapshot,
+  GUIDE_DATA,
+  renderAdminView,
+  renderGuideTab,
+  runInteractiveAdmin,
+} from './admin.mjs';
 import { canonicalizeWorkspace, getPackageRoot, getSquadsHome } from './paths.mjs';
 import {
   addSeat,
@@ -17,11 +24,20 @@ import {
   retireSeat,
 } from './squad-store.mjs';
 
-const HELP_TEXT = `pi-squads — Assemble, park, and regroup teams of AI experts on top of pi-comms
+const HELP_TEXT = `pi-squads — Captain's front door for assembling, parking, and regrouping AI squads on pi-comms
 
-Usage:
+Captain's View & Guide:
+  pi-squads                                Open the interactive 4-tab Captain's View (in a terminal)
+  pi-squads admin [squads|experts|windows|guide|all] [--all] [--cwd <dir>] [--json]
+  pi-squads guide [--json]                 Plain-English glossary, 3-step quick start, and cheat sheet
+
+Experts & Formations:
   pi-squads experts [--cwd <dir>] [--json]
+  pi-squads expert <id> [--cwd <dir>] [--json]
+  pi-squads create-expert <id> [--title <name>] [--runtime <pi|agy>] [--summary <text>] [--body <text>] [--workspace] [--cwd <dir>] [--json]
   pi-squads formations [--cwd <dir>] [--json]
+
+Squad Lifecycle:
   pi-squads list [--cwd <dir>] [--all] [--json]
   pi-squads prepare <squad> [role:expert | expert ...] [--formation <name>] [--goal <text>]
                     [--runtime <pi|agy | role=pi|agy>] [--model <id | role=id>] [--dry-run] [--cwd <dir>] [--json]
@@ -52,6 +68,9 @@ const VALUE_FLAGS = new Set([
   '--who',
   '--text',
   '--target',
+  '--title',
+  '--summary',
+  '--body',
 ]);
 
 function splitKeyValue(raw) {
@@ -85,6 +104,14 @@ function parseArgs(argv) {
       flags.dryRun = true;
       continue;
     }
+    if (rawArg === '--workspace') {
+      flags.workspace = true;
+      continue;
+    }
+    if (rawArg === '--interactive') {
+      flags.interactive = true;
+      continue;
+    }
 
     let flagName = rawArg;
     let inlineValue;
@@ -97,7 +124,9 @@ function parseArgs(argv) {
     const readValue = () => {
       if (inlineValue !== undefined) return inlineValue;
       const next = argv[i + 1];
-      if (next === undefined) throw new Error(`Missing value for ${flagName}`);
+      if (next === undefined || next.startsWith('-')) {
+        throw new Error(`Missing value for ${flagName} (use ${flagName}=<value> for values starting with "-")`);
+      }
       i += 1;
       return next;
     };
@@ -255,25 +284,94 @@ function writeOut(io, jsonMode, payload, humanText) {
   }
 }
 
-export async function runCli(
-  argv,
-  io = {
-    stdout: (s) => process.stdout.write(s),
-    stderr: (s) => process.stderr.write(s),
-  }
-) {
+const DEFAULT_IO = {
+  stdout: (s) => process.stdout.write(s),
+  stderr: (s) => process.stderr.write(s),
+};
+
+export async function runCli(argv, io = DEFAULT_IO) {
   let jsonMode = argv.includes('--json');
   try {
     const { positionals, flags } = parseArgs(argv);
     jsonMode = Boolean(flags.json);
 
-    if (flags.help || positionals.length === 0) {
+    if (flags.help) {
+      io.stdout(HELP_TEXT);
+      return 0;
+    }
+
+    if (positionals.length === 0) {
+      const isDefaultTty = io === DEFAULT_IO && process.stdout.isTTY && process.stdin.isTTY && !jsonMode;
+      if (isDefaultTty) {
+        const cwd = flags.cwd ? canonicalizeWorkspace(flags.cwd) : canonicalizeWorkspace(process.cwd());
+        return await runInteractiveAdmin({ cwd, all: Boolean(flags.all), initialTab: 'squads' });
+      }
       io.stdout(HELP_TEXT);
       return 0;
     }
 
     const [cmd, ...rest] = positionals;
     const cwd = flags.cwd ? canonicalizeWorkspace(flags.cwd) : canonicalizeWorkspace(process.cwd());
+
+    if (cmd === 'admin' || cmd === 'ui' || cmd === 'dashboard') {
+      const tab = (rest[0] || 'squads').toLowerCase();
+      const canInteract =
+        (cmd === 'ui' || flags.interactive) && io === DEFAULT_IO && process.stdout.isTTY && process.stdin.isTTY && !jsonMode;
+      if (canInteract) {
+        return await runInteractiveAdmin({ cwd, all: Boolean(flags.all), initialTab: tab === 'all' ? 'squads' : tab });
+      }
+      const snapshot = buildAdminSnapshot({ cwd, all: Boolean(flags.all) });
+      writeOut(io, jsonMode, { tab, ...snapshot }, renderAdminView(snapshot, tab));
+      return 0;
+    }
+
+    if (cmd === 'guide' || cmd === 'tutorial' || cmd === 'glossary') {
+      writeOut(io, jsonMode, { guide: GUIDE_DATA }, renderGuideTab(null));
+      return 0;
+    }
+
+    if (cmd === 'expert') {
+      const [expertId] = rest;
+      if (!expertId) throw new Error('Usage: pi-squads expert <id> [--cwd <dir>] [--json]');
+      const expert = resolveExpert(cwd, expertId);
+      const human = [
+        `${expert.title} (${expert.id}) [${expert.runtime === 'pi' ? 'Pi' : 'Antigravity'}] · source: ${expert.source}`,
+        ...(expert.summary ? [`Summary: ${expert.summary}`] : []),
+        `File: ${expert.filePath}`,
+        '',
+        expert.body,
+      ].join('\n');
+      writeOut(io, jsonMode, { expert }, human);
+      return 0;
+    }
+
+    if (cmd === 'create-expert') {
+      const [expertId] = rest;
+      if (!expertId) {
+        throw new Error(
+          'Usage: pi-squads create-expert <id> [--title <name>] [--runtime <pi|agy>] [--summary <text>] [--body <text>] [--workspace]'
+        );
+      }
+      if (flags.hasScopedRuntime) {
+        throw new Error('For "create-expert", pass --runtime <pi|agy> directly (without "role=").');
+      }
+      const created = createExpert({
+        cwd,
+        id: expertId,
+        title: flags.title,
+        runtime: flags.runtime || 'pi',
+        summary: flags.summary || '',
+        body: flags.body || '',
+        scope: flags.workspace ? 'workspace' : 'global',
+      });
+      writeOut(
+        io,
+        jsonMode,
+        { expert: created },
+        `Created expert "${created.id}" (${created.title}, ${created.runtime}) at ${created.filePath}`
+      );
+      return 0;
+    }
 
     if (cmd === 'experts') {
       const experts = listExperts(cwd).map(({ body, ...meta }) => meta);

@@ -49,10 +49,16 @@ export function parseFrontmatter(markdown) {
 }
 
 function unquote(value) {
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
+  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+    try {
+      const parsed = JSON.parse(value);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      // Fall back to stripping outer quotes for non-JSON quoted scalars
+    }
+    return value.slice(1, -1);
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
     return value.slice(1, -1);
   }
   return value;
@@ -126,4 +132,59 @@ export function resolveExpert(cwd, id) {
   }
   const available = listExperts(cwd).map((e) => e.id).join(', ');
   throw new Error(`Unknown expert "${id}". Available experts: ${available || '(none)'}`);
+}
+
+export function createExpert({
+  cwd = process.cwd(),
+  id,
+  title,
+  runtime = 'pi',
+  summary = '',
+  body = '',
+  scope = 'global',
+} = {}) {
+  const cleanId = validateSlug(id, 'expert id');
+  const cleanRuntime = String(runtime || 'pi').trim().toLowerCase();
+  if (cleanRuntime !== 'pi' && cleanRuntime !== 'agy') {
+    throw new Error(`Unsupported runtime "${runtime}". Expected "pi" or "agy".`);
+  }
+  const cleanTitle = String(title || cleanId).trim();
+  const cleanSummary = String(summary || '').trim();
+  const cleanBody =
+    String(body || '').trim() ||
+    `Own ${cleanTitle} responsibilities in this workspace. Inspect existing files before making changes, return clear file-cited findings, and ask before expanding scope.`;
+
+  const targetDir =
+    scope === 'workspace'
+      ? path.join(getWorkspaceDir(cwd), 'experts')
+      : path.join(getSquadsHome(), 'experts');
+  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  const filePath = path.join(targetDir, `${cleanId}.md`);
+  if (fs.existsSync(filePath)) {
+    throw new Error(`Expert "${cleanId}" already exists at ${filePath}.`);
+  }
+
+  const frontmatter = [
+    '---',
+    `id: ${cleanId}`,
+    `title: ${JSON.stringify(cleanTitle)}`,
+    `runtime: ${cleanRuntime}`,
+    ...(cleanSummary ? [`summary: ${JSON.stringify(cleanSummary)}`] : []),
+    'model: ""',
+    'refs: []',
+    '---',
+    '',
+    cleanBody,
+    '',
+  ].join('\n');
+
+  try {
+    fs.writeFileSync(filePath, frontmatter, { flag: 'wx', mode: 0o600 });
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      throw new Error(`Expert "${cleanId}" already exists at ${filePath}.`);
+    }
+    throw err;
+  }
+  return loadExpertFile(filePath, scope === 'workspace' ? 'workspace' : 'global');
 }
