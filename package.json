@@ -5,6 +5,14 @@
   "type": "module",
   "license": "MIT",
   "author": "Tran Hoang Nguyen",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tranhoangnguyen03/pi-squads.git"
+  },
+  "homepage": "https://github.com/tranhoangnguyen03/pi-squads#readme",
+  "bugs": {
+    "url": "https://github.com/tranhoangnguyen03/pi-squads/issues"
+  },
   "engines": {
     "node": ">=22.19.0"
   },
