@@ -196,12 +196,13 @@ function execPiCommsSync(binPath, args, env = process.env, timeoutMs = 10_000) {
   });
 }
 
-async function execPiCommsAsync(binPath, args, env = process.env, timeoutMs = 75_000) {
+async function execPiCommsAsync(binPath, args, env = process.env, timeoutMs = 75_000, signal) {
   const spec = buildCommsSpawnSpec(binPath, args, env);
   const { stdout } = await execFileAsync(spec.cmd, spec.argv, {
     ...spec.opts,
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
+    ...(signal ? { signal } : {}),
   });
   return stdout;
 }
@@ -241,15 +242,16 @@ export function queryCommsWindows(env = process.env) {
   }
 }
 
-export async function queryCommsWindowsAsync(env = process.env) {
+export async function queryCommsWindowsAsync(env = process.env, signal) {
   const bin = resolvePiCommsBin(env);
   if (!bin) {
     return { available: false, brokerOnline: false, peers: [], error: 'pi-comms CLI not found' };
   }
   try {
-    const raw = await execPiCommsAsync(bin, ['windows', 'list', '--json'], env, 15_000);
+    const raw = await execPiCommsAsync(bin, ['windows', 'list', '--json'], env, 15_000, signal);
     return parseWindowsListOutput(raw);
   } catch (err) {
+    if (signal?.aborted) throw err;
     return {
       available: true,
       brokerOnline: false,
@@ -259,7 +261,7 @@ export async function queryCommsWindowsAsync(env = process.env) {
   }
 }
 
-export async function runCommsWindowAction(action, target, runtime, env = process.env) {
+export async function runCommsWindowAction(action, target, runtime, env = process.env, signal) {
   if (action !== 'wake' && action !== 'stop') {
     throw new Error(`Unsupported Captain's View window action "${action}". Use Main to spawn new windows.`);
   }
@@ -269,13 +271,16 @@ export async function runCommsWindowAction(action, target, runtime, env = proces
   }
   const args = ['windows', action, `--target=${target}`, ...(runtime ? [`--runtime=${runtime}`] : []), '--json'];
   try {
-    const raw = await execPiCommsAsync(bin, args, env, 75_000);
+    const raw = await execPiCommsAsync(bin, args, env, 75_000, signal);
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.ok !== true) {
       throw new Error(parsed?.error?.message || `pi-comms windows ${action} failed`);
     }
     return parsed;
   } catch (err) {
+    if (signal?.aborted) {
+      throw new Error('Cancelled.');
+    }
     throw new Error(parseCommsCliError(err));
   }
 }
@@ -378,8 +383,8 @@ export function buildAdminSnapshot({ cwd = process.cwd(), all = false, env = pro
   return assembleSnapshot({ cwd, all, windowsInfo: queryCommsWindows(env) });
 }
 
-export async function buildAdminSnapshotAsync({ cwd = process.cwd(), all = false, env = process.env } = {}) {
-  const windowsInfo = await queryCommsWindowsAsync(env);
+export async function buildAdminSnapshotAsync({ cwd = process.cwd(), all = false, env = process.env, signal } = {}) {
+  const windowsInfo = await queryCommsWindowsAsync(env, signal);
   return assembleSnapshot({ cwd, all, windowsInfo });
 }
 

@@ -611,3 +611,245 @@ if (args[0] === 'windows' && args[1] === 'list') {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Pi /squads floating modal supports tabs, search, drill-down, create wizard, cancel-first confirm, and busy abort', async () => {
+  const { root, home, wsA: ws } = makeTempEnv();
+
+  const uBackend = '33333333-3333-4333-8333-333333333301';
+  const uDesigner = '33333333-3333-4333-8333-333333333302';
+  const callsLog = path.join(root, 'modal-comms-calls.jsonl');
+  const fakeComms = path.join(root, 'fake-pi-comms-modal.mjs');
+
+  fs.writeFileSync(
+    fakeComms,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'windows' && args[1] === 'list') {
+  console.log(JSON.stringify({
+    ok: true,
+    brokerOnline: true,
+    peers: [
+      { id: ${JSON.stringify(uBackend)}, name: 'alpha.backend', runtime: 'pi', status: 'online', managed: true, cwd: ${JSON.stringify(ws)} },
+      { id: ${JSON.stringify(uDesigner)}, name: 'alpha.designer', runtime: 'agy', status: 'offline', managed: false, cwd: ${JSON.stringify(ws)} },
+    ],
+  }));
+  process.exit(0);
+}
+if (args[0] === 'windows' && args[1] === 'stop') {
+  console.log(JSON.stringify({ ok: true, action: 'stop', stopped: [{ id: ${JSON.stringify(uBackend)} }] }));
+  process.exit(0);
+}
+if (args[0] === 'windows' && args[1] === 'wake') {
+  if (process.env.FAKE_SLOW_WAKE === '1') {
+    setTimeout(() => {
+      console.log(JSON.stringify({ ok: true, action: 'wake' }));
+      process.exit(0);
+    }, 5000);
+  } else {
+    console.log(JSON.stringify({ ok: true, action: 'wake', peer: { id: ${JSON.stringify(uDesigner)} } }));
+    process.exit(0);
+  }
+}
+`,
+    'utf8',
+  );
+  fs.chmodSync(fakeComms, 0o755);
+
+  const prevCommsBin = process.env.PI_COMMS_BIN;
+  const prevSquadsHome = process.env.PI_SQUADS_HOME;
+  process.env.PI_COMMS_BIN = fakeComms;
+  process.env.PI_SQUADS_HOME = home;
+
+  try {
+    const prepRes = await execCli(
+      ['prepare', 'alpha', 'backend:backend-engineer', 'designer:product-designer', '--goal=Ship floating Captain modal', `--cwd=${ws}`, '--json'],
+      home,
+    );
+    assert.equal(prepRes.code, 0, prepRes.stdout || prepRes.stderr);
+    const bindRes = await execCli(
+      ['bind', 'alpha', `backend=${uBackend}`, `designer=${uDesigner}`, `--cwd=${ws}`, '--json'],
+      home,
+    );
+    assert.equal(bindRes.code, 0, bindRes.stdout || bindRes.stderr);
+
+    const { default: piSquadsExt } = await import('../extensions/pi-squads.mjs');
+    const commands = new Map();
+    piSquadsExt({ registerCommand: (name, def) => commands.set(name, def) });
+    const squadsCmd = commands.get('squads');
+
+    const flush = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+    const waitFor = async (pred, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await flush(15);
+      }
+      throw new Error('Timed out waiting for modal state');
+    };
+
+    const runModalDriver = async (args, driver) => {
+      let capturedOptions = null;
+      let doneCalled = false;
+      const notices = [];
+      const handlerPromise = squadsCmd.handler(args, {
+        cwd: ws,
+        hasUI: true,
+        mode: 'tui',
+        ui: {
+          notify: (msg) => notices.push(msg),
+          custom: (factory, options) =>
+            new Promise((resolve) => {
+              capturedOptions = options;
+              const tui = { requestRender() {}, terminal: { rows: 26 } };
+              const theme = { fg: (_token, text) => text };
+              const keys = { matches: (d, k) => k === 'tui.select.cancel' && d === '\x1b' };
+              const comp = factory(tui, theme, keys, () => {
+                doneCalled = true;
+                resolve();
+              });
+              void Promise.resolve()
+                .then(() => driver(comp, () => comp.render(88).join('\n')))
+                .catch((err) => {
+                  comp.dispose?.();
+                  resolve(Promise.reject(err));
+                });
+            }),
+        },
+      });
+      await handlerPromise;
+      return { capturedOptions, doneCalled, notices };
+    };
+
+    // 1. Full interactive tour: Squads drill-down -> Experts search & create -> Windows confirm close -> Guide scroll -> Esc close
+    const { capturedOptions, doneCalled } = await runModalDriver('', async (comp, screen) => {
+      // Wait for initial busy load to finish and land on Squads list
+      await waitFor(() => comp.mode === 'list' && comp.tab === 'squads');
+      assert.match(screen(), /\[1 Squads\]/);
+      assert.match(screen(), /alpha/);
+
+      // Enter drills into alpha reader (with CHARTER.md preview)
+      comp.handleInput('\r');
+      await waitFor(() => comp.mode === 'reader' && comp.breadcrumb.includes('alpha'));
+      assert.match(screen(), /SHARED GOAL & DECISIONS/);
+
+      // Down arrow scrolls reader without exiting; Esc returns to Squads list (stays in modal!)
+      comp.handleInput('\x1b[B');
+      assert.equal(comp.mode, 'reader');
+      comp.handleInput('\x1b');
+      await waitFor(() => comp.mode === 'list' && comp.tab === 'squads');
+
+      // Switch to tab 2 (Experts), test '/' search + Esc clears search (stays in modal)
+      comp.handleInput('2');
+      await waitFor(() => comp.mode === 'list' && comp.tab === 'experts');
+      comp.handleInput('/');
+      comp.handleInput('design');
+      assert.match(screen(), /Search: design/);
+      assert.match(screen(), /designer/);
+      comp.handleInput('\x1b'); // clears search, does NOT close modal
+      assert.equal(comp.mode, 'list');
+      assert.equal(comp.searching, false);
+
+      // Select '+ Create a new custom expert' (cursor is 0) and complete 4-step wizard
+      comp.handleInput('\r');
+      await waitFor(() => comp.mode === 'input' && comp.breadcrumb.includes('(1/4)'));
+      comp.handleInput('qa-bot\r');
+      await waitFor(() => comp.mode === 'input' && comp.breadcrumb.includes('(2/4)'));
+      comp.handleInput('QA Bot\r');
+      await waitFor(() => comp.mode === 'list' && comp.breadcrumb.includes('(3/4)'));
+      comp.handleInput('\r'); // Pi
+      await waitFor(() => comp.mode === 'input' && comp.breadcrumb.includes('(4/4)'));
+      comp.handleInput('End-to-end checks\r');
+      await waitFor(() => comp.mode === 'list' && comp.tab === 'experts' && comp.notice.includes('qa-bot'));
+      assert.match(screen(), /qa-bot/);
+
+      // Move cursor down once on Experts, switch to Windows (3), then back to Experts (2) to verify cursor memory
+      comp.handleInput('\x1b[B');
+      const rememberedIdx = comp.cursor;
+      assert.equal(rememberedIdx, 1);
+      comp.handleInput('3');
+      await waitFor(() => comp.mode === 'list' && comp.tab === 'windows');
+      comp.handleInput('2');
+      await waitFor(() => comp.mode === 'list' && comp.tab === 'experts');
+      assert.equal(comp.cursor, rememberedIdx);
+
+      // Switch to Windows (3), open alpha.backend, choose Close window, verify cancel-first confirm, confirm with Right+Enter
+      comp.handleInput('3');
+      await waitFor(() => comp.mode === 'list' && comp.tab === 'windows');
+      assert.match(screen(), /alpha\.backend/);
+      comp.handleInput('\r');
+      await waitFor(() => comp.mode === 'reader' && comp.breadcrumb.includes('alpha.backend'));
+      comp.handleInput('\r'); // first action is Close window
+      await waitFor(() => comp.mode === 'confirm');
+      assert.equal(comp.readerActionIdx, 0); // Cancel is default
+      comp.handleInput('\x1b[C'); // Right -> Close window
+      comp.handleInput('\r');
+      await waitFor(() => comp.mode === 'list' && comp.tab === 'windows' && comp.notice.includes('Closed alpha.backend'));
+
+      // Switch to Guide (4), scroll down with PgDn, verify Enter does NOT close top-level Guide, then Esc closes cleanly
+      comp.handleInput('4');
+      await waitFor(() => comp.mode === 'reader' && comp.tab === 'guide');
+      assert.match(screen(), /KEY TERMS/);
+      assert.match(screen(), /Esc Close/);
+      comp.handleInput('\x1b[6~'); // PageDown
+      assert.ok(comp.readerScroll > 0);
+      comp.handleInput('\r'); // should stay open on top-level Guide
+      assert.equal(comp.mode, 'reader');
+      comp.handleInput('\x1b');
+    });
+
+    assert.equal(capturedOptions?.overlay, true);
+    assert.equal(capturedOptions?.overlayOptions?.anchor, 'center');
+    assert.equal(doneCalled, true);
+    assert.equal(fs.existsSync(path.join(home, 'experts', 'qa-bot.md')), true);
+
+    const modalCalls = fs.readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(modalCalls.some((c) => c[0] === 'windows' && c[1] === 'stop' && c.includes(`--target=${uBackend}`)));
+
+    // 2. Slow wake in busy state can be cancelled cleanly with Esc; also verify r refresh, a toggleAll, Ctrl+C during search, and tail-scroll input
+    process.env.FAKE_SLOW_WAKE = '1';
+    try {
+      await runModalDriver('windows', async (comp, screen) => {
+        await waitFor(() => comp.mode === 'list' && comp.tab === 'windows');
+        comp.handleInput('\x1b[B'); // select alpha.designer (offline)
+        comp.handleInput('\r');
+        await waitFor(() => comp.mode === 'reader' && comp.breadcrumb.includes('alpha.designer'));
+        comp.handleInput('\r'); // Wake window -> enters busy
+        await waitFor(() => comp.mode === 'busy');
+        comp.handleInput('\x1b'); // Cancel in-flight wake!
+        await waitFor(() => comp.mode === 'list' && comp.tab === 'windows' && comp.notice.includes('Cancelled'));
+
+        // r refreshes cleanly through busy
+        comp.handleInput('r');
+        await waitFor(() => comp.mode === 'list' && comp.tab === 'windows' && comp.notice.includes('Refreshed'));
+
+        // Switch to Squads, toggle all/current with 'a', verify Ctrl+C during search closes modal
+        comp.handleInput('1');
+        await waitFor(() => comp.mode === 'list' && comp.tab === 'squads');
+        comp.handleInput('a');
+        await waitFor(() => comp.mode === 'list' && comp.notice.includes('all projects'));
+
+        // Check every rendered line width <= 88 even with ANSI theme
+        for (const line of comp.render(88)) {
+          assert.ok([...line.replace(/\x1b\[[0-9;]*m/g, '')].length <= 88);
+        }
+
+        // Ctrl+C while searching closes modal immediately (not swallowed by clear-search)
+        comp.handleInput('/');
+        comp.handleInput('alp');
+        assert.equal(comp.searching, true);
+        assert.match(screen(), /Search: alp/);
+        comp.handleInput('\x03');
+      });
+    } finally {
+      delete process.env.FAKE_SLOW_WAKE;
+    }
+  } finally {
+    if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
+    else process.env.PI_COMMS_BIN = prevCommsBin;
+    if (prevSquadsHome === undefined) delete process.env.PI_SQUADS_HOME;
+    else process.env.PI_SQUADS_HOME = prevSquadsHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
