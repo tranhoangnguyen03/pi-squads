@@ -99,27 +99,30 @@ function withSquadLock(squadDir, fn) {
     if (canAdvance) {
       const nextEpoch = maxEpoch + 1;
       const candidatePath = path.join(lockDir, `lock.${nextEpoch}`);
-      let fd = null;
+      const tmpPath = path.join(lockDir, `.cand-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+      let published = false;
       try {
-        fd = fs.openSync(candidatePath, 'wx');
+        // Write full owner record first, then publish exclusively via atomic linkSync (never an empty epoch file)
         fs.writeFileSync(
-          fd,
+          tmpPath,
           `${JSON.stringify({ state: 'held', epoch: nextEpoch, pid: process.pid, token })}\n`,
           'utf8'
         );
-      } catch (err) {
-        if (err?.code !== 'EEXIST') throw err;
+        try {
+          fs.linkSync(tmpPath, candidatePath);
+          published = true;
+        } catch (err) {
+          if (err?.code !== 'EEXIST') throw err;
+        }
       } finally {
-        if (fd !== null) {
-          try {
-            fs.closeSync(fd);
-          } catch {
-            // ignore
-          }
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore
         }
       }
 
-      if (fd !== null) {
+      if (published) {
         const afterEpochs = listLockEpochs(lockDir);
         const afterMax = afterEpochs.length > 0 ? afterEpochs[afterEpochs.length - 1] : nextEpoch;
         if (afterMax === nextEpoch) {
