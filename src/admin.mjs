@@ -45,7 +45,19 @@ export const GUIDE_DATA = {
     },
     {
       term: 'Approval',
-      meaning: 'Permission to talk. Brand-new windows Main opens are ready automatically; older ones ask first.',
+      meaning: 'Permission to talk. Owning a teammate (by opening or taking it over) approves chat automatically unless you explicitly revoked it.',
+    },
+    {
+      term: 'Ownership',
+      meaning: 'Each teammate belongs to the Main chat that opened it. One Main can never accidentally close or wake another squad\'s windows.',
+    },
+    {
+      term: 'Take over',
+      meaning: 'Move a leftover teammate (or one from another chat) into your current chat — asks your approval once, and chat approval comes with it.',
+    },
+    {
+      term: 'Clean up',
+      meaning: 'Sweep leftover windows with no active boss and dead crash records. Never touches active squads or saved chat history.',
     },
   ],
   quickStart: [
@@ -59,6 +71,8 @@ export const GUIDE_DATA = {
     { goal: 'Open one quick helper', say: '"Open a Pi reviewer in this folder"', shortcut: 'pi-comms windows spawn' },
     { goal: 'Send parallel work', say: '"Have Designer sketch X and Backend audit Y"', shortcut: '(Main stays free to chat)' },
     { goal: 'Steer one teammate', say: 'Click their terminal window and type directly', shortcut: '(They update Main)' },
+    { goal: 'Take over a leftover or other chat\'s teammate', say: '"Take over yesterday\'s checkout squad" or "Take over helper from Chat A"', shortcut: '/squads → Windows → Take over here' },
+    { goal: 'Clean up leftover windows', say: '"Clean up leftover windows"', shortcut: '/squads → Windows → press c · pi-comms cleanup' },
     { goal: 'Wrap up for the day', say: '"Park checkout"', shortcut: 'pi-squads park checkout' },
     { goal: 'Pick up days later', say: '"Regroup checkout — focus on promo codes"', shortcut: 'pi-squads regroup checkout' },
     { goal: 'Swap or retire a role', say: '"Retire Designer from checkout and add DevOps"', shortcut: 'pi-squads add / retire' },
@@ -214,41 +228,63 @@ function parseWindowsListOutput(raw) {
       available: true,
       brokerOnline: false,
       peers: [],
+      leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
       error: parsed?.error?.message || 'Unable to list windows',
     };
   }
+  const ls = parsed.leftoverSummary || {};
   return {
     available: true,
     brokerOnline: Boolean(parsed.brokerOnline),
     peers: Array.isArray(parsed.peers) ? parsed.peers : [],
+    leftoverSummary: {
+      orphanedLiveCount: Number(ls.orphanedLiveCount || 0),
+      staleDeadCount: Number(ls.staleDeadCount || 0),
+      brokenLinkCount: Number(ls.brokenLinkCount || 0),
+    },
     error: null,
   };
 }
 
-export function queryCommsWindows(env = process.env) {
+export function queryCommsWindows(env = process.env, { callerId } = {}) {
   const bin = resolvePiCommsBin(env);
   if (!bin) {
-    return { available: false, brokerOnline: false, peers: [], error: 'pi-comms CLI not found' };
+    return {
+      available: false,
+      brokerOnline: false,
+      peers: [],
+      leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
+      error: 'pi-comms CLI not found',
+    };
   }
+  const args = ['windows', 'list', '--scope=all', ...(callerId ? [`--caller-id=${callerId}`] : []), '--json'];
   try {
-    return parseWindowsListOutput(execPiCommsSync(bin, ['windows', 'list', '--json'], env, 10_000));
+    return parseWindowsListOutput(execPiCommsSync(bin, args, env, 10_000));
   } catch (err) {
     return {
       available: true,
       brokerOnline: false,
       peers: [],
+      leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
       error: parseCommsCliError(err),
     };
   }
 }
 
-export async function queryCommsWindowsAsync(env = process.env, signal) {
+export async function queryCommsWindowsAsync(env = process.env, signal, { callerId } = {}) {
   const bin = resolvePiCommsBin(env);
   if (!bin) {
-    return { available: false, brokerOnline: false, peers: [], error: 'pi-comms CLI not found' };
+    return {
+      available: false,
+      brokerOnline: false,
+      peers: [],
+      leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
+      error: 'pi-comms CLI not found',
+    };
   }
+  const args = ['windows', 'list', '--scope=all', ...(callerId ? [`--caller-id=${callerId}`] : []), '--json'];
   try {
-    const raw = await execPiCommsAsync(bin, ['windows', 'list', '--json'], env, 15_000, signal);
+    const raw = await execPiCommsAsync(bin, args, env, 15_000, signal);
     return parseWindowsListOutput(raw);
   } catch (err) {
     if (signal?.aborted) throw err;
@@ -256,6 +292,7 @@ export async function queryCommsWindowsAsync(env = process.env, signal) {
       available: true,
       brokerOnline: false,
       peers: [],
+      leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
       error: parseCommsCliError(err),
     };
   }
@@ -269,7 +306,10 @@ export async function runCommsWindowAction(action, target, runtime, env = proces
   if (!bin) {
     throw new Error('pi-comms CLI not found. Install pi-comms (>= 0.6.0) first.');
   }
-  const args = ['windows', action, `--target=${target}`, ...(runtime ? [`--runtime=${runtime}`] : []), '--json'];
+  const args =
+    action === 'stop' && target === '--all'
+      ? ['windows', 'stop', '--all', '--authority=global', ...(runtime ? [`--runtime=${runtime}`] : []), '--json']
+      : ['windows', action, `--target=${target}`, '--authority=global', ...(runtime ? [`--runtime=${runtime}`] : []), '--json'];
   try {
     const raw = await execPiCommsAsync(bin, args, env, 75_000, signal);
     const parsed = JSON.parse(raw);
@@ -281,6 +321,64 @@ export async function runCommsWindowAction(action, target, runtime, env = proces
     if (signal?.aborted) {
       throw new Error('Cancelled.');
     }
+    throw new Error(parseCommsCliError(err));
+  }
+}
+
+export async function runCommsTakeover({ targets = [], fromOwner, toOwnerId, runtime, env = process.env, signal } = {}) {
+  const bin = resolvePiCommsBin(env);
+  if (!bin) {
+    throw new Error('pi-comms CLI not found. Install pi-comms (>= 0.6.1) first.');
+  }
+  if (!toOwnerId) {
+    throw new Error('Take over requires an active chat session ID.');
+  }
+  const args = [
+    'windows',
+    'takeover',
+    '--authority=global',
+    `--to=${toOwnerId}`,
+    ...(fromOwner ? [`--from-owner=${fromOwner}`] : []),
+    ...targets.map((t) => `--target=${t}`),
+    ...(runtime ? [`--runtime=${runtime}`] : []),
+    '--json',
+  ];
+  try {
+    const raw = await execPiCommsAsync(bin, args, env, 30_000, signal);
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.ok !== true) {
+      throw new Error(parsed?.error?.message || 'pi-comms windows takeover failed');
+    }
+    return parsed;
+  } catch (err) {
+    if (signal?.aborted) throw new Error('Cancelled.');
+    throw new Error(parseCommsCliError(err));
+  }
+}
+
+export async function runCommsCleanup({ mode = 'scan', toOwnerId, runtime, env = process.env, signal } = {}) {
+  const bin = resolvePiCommsBin(env);
+  if (!bin) {
+    throw new Error('pi-comms CLI not found. Install pi-comms (>= 0.6.1) first.');
+  }
+  const args = [
+    'windows',
+    'cleanup',
+    '--authority=global',
+    `--mode=${mode}`,
+    ...(toOwnerId ? [`--to=${toOwnerId}`] : []),
+    ...(runtime ? [`--runtime=${runtime}`] : []),
+    '--json',
+  ];
+  try {
+    const raw = await execPiCommsAsync(bin, args, env, 75_000, signal);
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.ok !== true) {
+      throw new Error(parsed?.error?.message || 'pi-comms windows cleanup failed');
+    }
+    return parsed;
+  } catch (err) {
+    if (signal?.aborted) throw new Error('Cancelled.');
     throw new Error(parseCommsCliError(err));
   }
 }
@@ -335,7 +433,7 @@ function assembleSnapshot({ cwd, all, windowsInfo }) {
   for (const sq of allSquads) {
     for (const seat of sq.seats) {
       if (seat.peerId && seat.state !== 'retired') {
-        seatOwnerByPeerId.set(seat.peerId, { squad: sq.name, role: seat.role });
+        seatOwnerByPeerId.set(seat.peerId, { squad: sq.name, squadDir: sq.squadDir, role: seat.role });
       }
     }
   }
@@ -357,6 +455,7 @@ function assembleSnapshot({ cwd, all, windowsInfo }) {
     return {
       ...w,
       squad: owner?.squad || null,
+      squadDir: owner?.squadDir || null,
       role: owner?.role || null,
     };
   });
@@ -373,18 +472,19 @@ function assembleSnapshot({ cwd, all, windowsInfo }) {
       available: windowsInfo.available,
       brokerOnline: windowsInfo.brokerOnline,
       error: windowsInfo.error || null,
+      leftoverSummary: windowsInfo.leftoverSummary || { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
       items: enrichedWindows,
     },
     guide: GUIDE_DATA,
   };
 }
 
-export function buildAdminSnapshot({ cwd = process.cwd(), all = false, env = process.env } = {}) {
-  return assembleSnapshot({ cwd, all, windowsInfo: queryCommsWindows(env) });
+export function buildAdminSnapshot({ cwd = process.cwd(), all = false, env = process.env, callerId } = {}) {
+  return assembleSnapshot({ cwd, all, windowsInfo: queryCommsWindows(env, { callerId }) });
 }
 
-export async function buildAdminSnapshotAsync({ cwd = process.cwd(), all = false, env = process.env, signal } = {}) {
-  const windowsInfo = await queryCommsWindowsAsync(env, signal);
+export async function buildAdminSnapshotAsync({ cwd = process.cwd(), all = false, env = process.env, signal, callerId } = {}) {
+  const windowsInfo = await queryCommsWindowsAsync(env, signal, { callerId });
   return assembleSnapshot({ cwd, all, windowsInfo });
 }
 
@@ -513,15 +613,37 @@ export function renderWindowsTab(snapshot, { interactive = false } = {}) {
     const online = snapshot.windows.items.filter((w) => w.status === 'online');
     const offline = snapshot.windows.items.filter((w) => w.status !== 'online');
 
+    const ls = snapshot.windows.leftoverSummary || {};
+    const leftoverCount = (ls.orphanedLiveCount || 0) + (ls.staleDeadCount || 0) + (ls.brokenLinkCount || 0);
+    if (leftoverCount > 0) {
+      lines.push(
+        boxLine(
+          `⚠ Leftovers: ${ls.orphanedLiveCount || 0} open without boss, ${(ls.staleDeadCount || 0) + (ls.brokenLinkCount || 0)} stale/broken (run: pi-comms cleanup)`
+        )
+      );
+      lines.push(boxLine(''));
+    }
+
     lines.push(boxLine(`OPEN NOW (${online.length})`));
     if (online.length === 0) {
       lines.push(boxLine('  (none open right now)'));
     } else {
       for (const w of online) {
-        const label = (w.name || w.id.slice(0, 8)).padEnd(20);
+        const label = (w.name || w.id.slice(0, 8)).padEnd(18);
         const app = `[${runtimeLabel(w.runtime)}]`.padEnd(13);
-        const owner = w.squad ? `Squad: ${w.squad}` : w.managed ? 'Solo teammate' : 'External';
-        lines.push(boxLine(`  ● ${label} ${app} ${owner}`));
+        const ownerTag =
+          w.ownership === 'orphan'
+            ? 'No boss'
+            : w.ownership === 'mine'
+              ? 'This chat'
+              : w.ownership === 'other'
+                ? `By ${w.ownerName || 'other'}`
+                : w.squad
+                  ? `Squad: ${w.squad}`
+                  : w.managed
+                    ? 'Solo teammate'
+                    : 'External';
+        lines.push(boxLine(`  ● ${label} ${app} ${ownerTag}`));
       }
     }
 

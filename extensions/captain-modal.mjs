@@ -202,6 +202,7 @@ export class CaptainModal {
     this.allowTabSwitch = true;
     this.allowRefresh = false;
     this.allowToggleAll = false;
+    this.allowCleanup = false;
     this.escLabel = 'Close';
     this.searching = false;
     this.searchQuery = '';
@@ -280,6 +281,7 @@ export class CaptainModal {
     allowTabSwitch = true,
     allowRefresh = false,
     allowToggleAll = false,
+    allowCleanup = false,
     escLabel = 'Close',
   }) {
     if (this.disposed) return Promise.resolve({ type: 'close' });
@@ -293,6 +295,7 @@ export class CaptainModal {
     this.allowTabSwitch = allowTabSwitch;
     this.allowRefresh = allowRefresh;
     this.allowToggleAll = allowToggleAll;
+    this.allowCleanup = allowCleanup;
     this.escLabel = escLabel;
     this.searching = false;
     this.searchQuery = '';
@@ -557,6 +560,10 @@ export class CaptainModal {
         this._settle({ type: 'toggleAll' });
         return;
       }
+      if (!this.searching && this.allowCleanup && (data === 'c' || data === 'C')) {
+        this._settle({ type: 'cleanup' });
+        return;
+      }
       if (
         isKey(data, 'ctrlC') ||
         isKey(data, 'escape') ||
@@ -686,6 +693,7 @@ export class CaptainModal {
     if (this.items.length > 0) parts.push('↑↓ Move', 'Enter Open');
     if (this.allowSearch) parts.push('/ Search');
     if (this.allowToggleAll) parts.push('a All/Current');
+    if (this.allowCleanup) parts.push('c Clean up');
     if (this.allowRefresh) parts.push('r Refresh');
     if (this.allowTabSwitch) parts.push('1-4/Tab Switch');
     parts.push(`Esc ${this.escLabel}`);

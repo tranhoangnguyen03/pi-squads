@@ -192,8 +192,26 @@ Halfway through, design is done and you need a DevOps Engineer to plan the rollo
 ### Scenario 8: Two squads in the same repo without mix-ups
 Suppose you have a `checkout` squad AND a `billing-bug` squad in the same repository, and **both** need a Backend Engineer.
 - Their folders stay separate under `~/.pi-squads/workspaces/<folder>/`: `checkout/` and `billing-bug/` (and two different repos can even reuse the same squad name without clashing).
-- Their windows get squad-prefixed names: `checkout.backend` vs `billing-bug.backend`.
-- `squad.json` tracks each window by its unique ID—so waking or parking `checkout` never touches `billing-bug`.
+- Their windows get squad-prefixed names (`checkout.backend` vs `billing-bug.backend`) **and** each window remembers which Main chat opened it (`pi-comms` lineage).
+- Even if Main A says "close all my windows" or both squads use the same short name like `reviewer`, Main A can only wake, reuse, or close its own descendants — never Squad B's windows.
+
+---
+
+### Scenario 9: Take over yesterday's squad (or switch a helper from Chat A to Chat B)
+You closed yesterday's Main chat and opened a brand-new Main today — or you started a helper in Chat A and now want it working under Chat B.
+- **Just ask the new Main in plain English (zero IDs needed):**
+  > *"Take over yesterday's `checkout` squad"* — or *"Take over `old-helper` from Chat A."*
+- Main looks up the windows read-only, explains who currently owns them, and pops **one final approval prompt** on your screen.
+- Once you approve, ownership (including any helpers under them) switches to this chat and chat approval is granted automatically (unless you had explicitly revoked chat earlier).
+- **Direct shortcut:** Open `/squads` → **Windows** → select the teammate → **`[Take over here]`** (or **`[Take over whole squad]`**).
+
+---
+
+### Scenario 10: Clean up leftover windows (2-click Captain's broom)
+After a busy week, a couple of windows from closed Main chats are still sitting open, or a crashed window left a stale record behind.
+- **Just ask any Main:** *"Clean up leftover windows"* — Main runs a read-only scan, explains what it found in plain English, and asks for your final approval before touching anything.
+- **Or 2 keypresses in `/squads`:** Open `/squads` → **Windows** → press **`c`** (or click the automatic leftover banner at the top) → review the summary card → choose **`[Close leftovers & tidy up]`**, **`[Take them over here]`**, or **`[Tidy dead records only]`** (`[Cancel]` is selected first so accidental Enter never closes anything).
+- **Safe by design:** Active teams are never touched, manually opened windows are never closed, and saved chat history is never deleted.
 
 ---
 
@@ -206,4 +224,6 @@ Suppose you have a `checkout` squad AND a `billing-bug` squad in the same reposi
 | **Long chats get summarized (compacted)** | Expert slowly forgets their role or constraints | Role + goal live in files on disk, not just chat; Main sends a 1-line "re-read your file" nudge on regroup |
 | **Direct squadmate chat goes off the rails** | Two agents loop back-and-forth or make secret decisions Main doesn't see | Default to Main-in-the-middle in v1; in v2, Main grants a temporary direct link on request for a specific issue and revokes it once solved |
 | **Parking without saving state** | You regroup next week and nobody remembers what's left to do | `park` updates `CHARTER.md` *before* closing the windows |
-| **Same role name in two squads** | Wrong window gets reused or messaged | Always prefix names (`<squad>.<role>`) and save exact window IDs in `squad.json` |
+| **Two squads running at the same time** | One Main closes or reuses another squad's window | `pi-comms` lineage scopes `spawn` reuse, `list`, `wake`, `stop`, and `stop all` strictly to each Main's own descendants |
+| **Clearing a Main window (`/clear` or `/new`)** | Fresh chat loses control of open teammates | Clearing wipes old chat memory and silently carries window ownership + approvals forward to the fresh chat (zero permission nags) |
+| **Leftover windows from a closed Main** | Orphaned terminals pile up | Automatic leftover banner in `/squads` → Windows (`c` to clean up) or ask any Main *"Clean up leftover windows"* |

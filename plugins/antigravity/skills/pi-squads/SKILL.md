@@ -17,12 +17,13 @@ Use `pi-squads` if it is on `$PATH`. Otherwise, try these bundled paths relative
 Always pass `--cwd "<target-workspace>"` if the shell working directory differs from the user's project folder. Run `pi-squads` mutations one at a time (or use batch `bind`).
 
 ## Prerequisites & Core Rules
-1. **MCP Server & tool preflight:** Before calling `prepare`, verify `comms_windows`, `comms_peers`, `comms_message`, `comms_ask`, and `comms_status` are available under `ServerName: "pi-comms_pi-comms"` (`pi-comms >= 0.6.0`).
+1. **MCP Server & tool preflight:** Before calling `prepare`, verify `comms_windows`, `comms_peers`, `comms_message`, `comms_ask`, and `comms_status` are available under `ServerName: "pi-comms_pi-comms"` (`pi-comms >= 0.6.1`).
 2. **Ensure live broker connection:** Call `comms_status`. If `enabled: false`, ask the user to run `/pi-comms:comms-connect`. If `enabled: true` and `hasLiveCreds: false`, run its `bootstrapCommand` via `run_command`. Always re-check `comms_status` and confirm `connected: true` before spawning (do not proceed if `connected: false`).
-3. **Never spawn peers out-of-band.** Use `pi-squads ... --json` only for files and manifests; use `comms_windows` to spawn/list/wake/stop both **Pi** and **Antigravity** windows, and `comms_message` / `comms_ask` to brief experts.
-4. **Full mixed-runtime support + structured outputs:** Pass each seat's `spec.runtime` (`"pi"` or `"agy"`) to `comms_windows`, and read exact returned UUIDs from `structuredContent.data.peer.id` (no fragile prose parsing).
-5. **Never silently adopt an unexpected `already_online` peer.** Pause and confirm with the user before binding or re-spawning with `fresh: true`.
-6. **Main owns `CHARTER.md`.** Update `CHARTER.md` with verified decisions and before parking a squad.
+3. **Never spawn peers out-of-band.** Use `pi-squads ... --json` only for files and manifests; use `comms_windows` to spawn/list/wake/stop/takeover/cleanup both **Pi** and **Antigravity** windows, and `comms_message` / `comms_ask` to brief experts.
+4. **Lineage safety & ownership:** Routine `comms_windows` actions (`list` default `scope:"mine"`, `wake`, `stop`, `stop all`) stay strictly inside this Main's own lineage so parallel squads never clash. Ownership implies chat approval (on spawn, takeover, and `/clear` carry-over) unless explicitly revoked.
+5. **Full mixed-runtime support + structured outputs:** Pass each seat's `spec.runtime` (`"pi"` or `"agy"`) to `comms_windows`, and read exact returned UUIDs from `structuredContent.data.peer.id` (no fragile prose parsing).
+6. **Never silently adopt an unexpected `already_online` peer.** Pause and confirm with the user before binding or re-spawning with `fresh: true`.
+7. **Main owns `CHARTER.md`.** Update `CHARTER.md` with verified decisions and before parking a squad.
 
 ## Workflows
 
@@ -68,13 +69,17 @@ Always pass `--cwd "<target-workspace>"` if the shell working directory differs 
 1. Run `pi-squads regroup <squad> [--focus "<today's focus>"] --cwd "<workspace>" --json`.
 2. Wake each seat in `seatsToWake` via `comms_windows({ "action": "wake", "target": "<peerId>" })` (works for both Pi and Antigravity seats).
    - If `wake` fails (e.g. `TRANSCRIPT_NOT_FOUND`) and the user approves replacing the seat, call `comms_windows({ "action": "spawn", "runtime": "<seat.runtime>", "name": "<seat.peerName>", "cwd": "<seat.cwd>", "fresh": true })` (include `"model": "<seat.model>"` only when `seat.model` is present) and run `pi-squads bind <squad> <role>=<newUuid>`.
-   - If you are in a **new** Antigravity session (not the original one that spawned the squad), check approval via `comms_peers` before messaging.
+   - If you are in a **new** Antigravity session (not the original one that spawned the squad) and `wake` returns `NOT_IN_LINEAGE`, call `comms_windows({ "action": "takeover", "targets": ["<peerId1>", ...] })` first — Antigravity will pop a single native human approval prompt, transfer ownership + chat approvals to this chat, and then `wake` will succeed cleanly.
 3. Confirm live peer IDs match saved seats, then send each seat its `reminderText` via `comms_message`:
    ```json
    { "to": "<peerId>", "subject": "Squad <squad> regroup", "text": "<reminderText>" }
    ```
 4. If `pendingSeats` is non-empty, ask the user whether to spawn, `bind`, and brief them via `comms_message` using each seat's `kickoffText`.
 
-### 6. Add or retire a seat
+### 6. Take over a teammate/squad or Clean up leftovers
+- **Take over** (*"Take over yesterday's checkout squad"* or *"Take over old-helper from Chat A"*): inspect read-only via `comms_windows({ "action": "list", "scope": "all" })` (and `pi-squads status <squad> --json` if a squad was named), explain what will move in plain English (no UUIDs needed from the user), then call `comms_windows({ "action": "takeover", ... })`. Antigravity prompts the user for final approval and grants chat approval automatically unless previously revoked.
+- **Clean up** (*"Clean up leftover windows"*): call `comms_windows({ "action": "cleanup", "mode": "scan" })` first, explain what was found in plain English (confirming active teams and saved chat history won't be touched), ask which action they prefer (`close_orphans`, `takeover_orphans`, or `prune_only`), then invoke `comms_windows({ "action": "cleanup", "mode": "<chosen>" })` (which pops the final approval prompt).
+
+### 7. Add or retire a seat
 - **Add:** `pi-squads add <squad> <expert> [--role <alias>] [--runtime <pi|agy>] --cwd "<workspace>" --json` → `comms_windows` spawn → `bind` → `comms_message` with `subject` and `kickoffText`.
 - **Retire:** `pi-squads retire <squad> --role <role> [--reason "<why>"] --cwd "<workspace>" --json` → if `stopTarget` is non-null, call `comms_windows({ "action": "stop", "target": "<stopTarget.peerId>" })`.

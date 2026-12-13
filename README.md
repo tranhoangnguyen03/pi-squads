@@ -1,8 +1,9 @@
 # `pi-squads`
 
-Your single Captain's front door for assembling, viewing, parking, and regrouping mixed-runtime teams of AI experts across **Pi** and **Antigravity (`agy`)** — built cleanly on top of [`pi-comms`](https://github.com/tranhoangnguyen03/pi-comms) (`>= 0.6.0`).
+Your single Captain's front door for assembling, viewing, parking, regrouping, taking over, and cleaning up mixed-runtime teams of AI experts across **Pi** and **Antigravity (`agy`)** — built cleanly on top of [`pi-comms`](https://github.com/tranhoangnguyen03/pi-comms) (`>= 0.6.1`).
 
-- **One Captain's View (4 tabs):** Open `/squads` in Pi, `/pi-squads:squads` in Antigravity, or `pi-squads` in any terminal to see **Squads**, **Experts & Presets**, **all open & saved Windows** (across Pi and Antigravity), and a built-in **plain-English Guide & Glossary**.
+- **One Captain's View (4 tabs):** Open `/squads` in Pi (persistent floating modal), `/pi-squads:squads` in Antigravity, or `pi-squads` in any terminal to see **Squads**, **Experts & Presets**, **all open & saved Windows** (with ownership/leftover status, **Take over here**, and **`c` Clean up**), and a built-in **plain-English Guide & Glossary**.
+- **Lineage-safe multi-squad work:** Each Main chat owns only the teammates it opened (`pi-comms` lineage), so running two squads in parallel never collides on names or `"close all"`. `/clear` and `/new` silently carry your squad's windows forward; taking over a leftover squad or cleaning up orphans works either by asking Main in plain English (with one final approval prompt) or in 2 keypresses inside `/squads` → **Windows**.
 - **Full mixed-runtime teams:** Lead a mixed Pi + Antigravity squad from either Pi or Antigravity via `comms_windows` — no single-runtime limits.
 - **Private by default (`~/.pi-squads/`):** Never drops hidden files into your Git repo or cloud-synced folders (SharePoint, Dropbox, OneDrive).
 - **Composable experts:** Six built-in specialists (`backend-engineer`, `frontend-engineer`, `product-designer`, `devops-engineer`, `security-reviewer`, `product-marketer`), three ready-made presets (`backend-ship`, `product-design`, `gtm-launch`), and one-command custom experts (`pi-squads create-expert`).
@@ -11,7 +12,7 @@ Your single Captain's front door for assembling, viewing, parking, and regroupin
   - `members/<role>.md` — each expert owns only their own role & running notes
   - `log.md` — append-only dated bulletin board
   - `artifacts/` — shared deliverables folder
-- **Preserves `pi-comms` consent & auto-approval:** `pi-squads` manages files, briefs, and the Captain's View; your live Main session calls `comms_windows` directly so fresh-spawn auto-approval stays intact.
+- **Ownership implies approval:** `pi-squads` manages files, briefs, and the Captain's View; your live Main session calls `comms_windows` directly so spawning, taking over, and `/clear` carry-over automatically keep chat approval intact (while respecting explicit revokes).
 
 ## Installation
 
@@ -50,6 +51,10 @@ pi-squads experts
 pi-squads expert backend-engineer
 pi-squads create-expert data-analyst --title "Data Analyst" --runtime pi --summary "SQL, metrics, cohort checks"
 pi-squads formations
+
+# Clean up leftover windows (dry-run preview by default)
+pi-comms cleanup
+pi-comms cleanup --mode close_orphans
 
 # Squad lifecycle (run by Main alongside pi-comms comms_windows)
 pi-squads prepare checkout backend:backend-engineer designer:product-designer --goal "Redesign checkout flow" --json

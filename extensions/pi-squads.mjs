@@ -5,6 +5,8 @@ import {
   GUIDE_DATA,
   renderAdminView,
   renderGuideTab,
+  runCommsCleanup,
+  runCommsTakeover,
   runCommsWindowAction,
 } from '../src/admin.mjs';
 import { openCaptainModal } from './captain-modal.mjs';
@@ -95,13 +97,55 @@ function isAbortError(err) {
   return err.name === 'AbortError' || err.code === 'ABORT_ERR' || err.message === 'Cancelled.';
 }
 
-async function runModalSession(modal, { cwd, initialTab, initialAll }) {
+function ownershipPhrase(w) {
+  if (w.ownership === 'mine') return 'Owned by: this chat';
+  if (w.ownership === 'orphan') {
+    return w.ownerName ? `No boss (was ${w.ownerName})` : 'No boss (leftover)';
+  }
+  if (w.ownership === 'other') {
+    return w.ownerName ? `Owned by: ${w.ownerName}` : 'Owned by: another chat';
+  }
+  if (w.ownership === 'unassigned') return 'Opened manually';
+  return '';
+}
+
+function buildCleanupScanText(scan) {
+  const orphans = Array.isArray(scan.orphanedLive) ? scan.orphanedLive : [];
+  const stale = Array.isArray(scan.staleDead) ? scan.staleDead : [];
+  const broken = Array.isArray(scan.brokenLinks) ? scan.brokenLinks : [];
+  const total = orphans.length + stale.length + broken.length;
+  if (total === 0) {
+    return `Everything looks clean — no leftover windows, crashed records, or broken links.\n\nActive teams (${scan.activeProtectedCount ?? 0} window(s)) were not touched.`;
+  }
+  const lines = [`Found ${total} item(s) no longer attached to an active chat:`, ''];
+  if (orphans.length > 0) {
+    lines.push(`• ${orphans.length} open window(s) with no active boss:`);
+    for (const o of orphans) {
+      const prev = o.previousOwnerName ? ` (previously ${o.previousOwnerName})` : '';
+      lines.push(`    ${o.name || o.id.slice(0, 8)} ${runtimeTag(o.runtime)}${prev}`);
+    }
+  }
+  if (stale.length > 0) {
+    lines.push(`• ${stale.length} crashed window record(s) (already dead)`);
+  }
+  if (broken.length > 0) {
+    lines.push(`• ${broken.length} broken ownership link(s)`);
+  }
+  lines.push(
+    '',
+    `Active teams (${scan.activeProtectedCount ?? 0} window(s)) will NOT be touched.`,
+    'Saved chat history will NOT be deleted.',
+  );
+  return lines.join('\n');
+}
+
+async function runModalSession(modal, { cwd, initialTab, initialAll, callerId, onTakenOver }) {
   let tab = initialTab || 'squads';
   let showAllProjects = Boolean(initialAll);
   let snapshot;
   try {
     snapshot = await modal.busy(tab, "Loading Captain's View…", (signal) =>
-      buildAdminSnapshotAsync({ cwd, all: showAllProjects, signal }),
+      buildAdminSnapshotAsync({ cwd, all: showAllProjects, callerId, signal }),
     );
   } catch (err) {
     if (modal.disposed || isAbortError(err)) return;
@@ -112,7 +156,7 @@ async function runModalSession(modal, { cwd, initialTab, initialAll }) {
     if (modal.disposed) return false;
     try {
       const fresh = await modal.busy(activeTab, label, (signal) =>
-        buildAdminSnapshotAsync({ cwd, all: nextAll, signal }),
+        buildAdminSnapshotAsync({ cwd, all: nextAll, callerId, signal }),
       );
       if (modal.disposed) return false;
       snapshot = fresh;
@@ -377,41 +421,139 @@ async function runModalSession(modal, { cwd, initialTab, initialAll }) {
         modal.setNotice(winErr, 'warning');
       }
 
-      const items = snapshot.windows.items.map((w) => {
-        const stateText =
-          w.status === 'online'
-            ? w.managed
-              ? '● Online'
-              : '● External'
-            : w.managed
-              ? '○ Disconnected (managed)'
-              : '○ Saved offline';
-        const owner = w.squad ? `Squad: ${w.squad}` : 'Solo';
-        return {
-          id: `win:${w.id}`,
-          kind: 'window',
-          win: w,
-          badge: runtimeTag(w.runtime),
-          badgeTone: w.runtime === 'pi' ? 'accent' : 'success',
-          label: `${w.name || w.id.slice(0, 8)} · ${stateText}`,
-          detail: `${owner}${w.cwd ? ` · ${w.cwd}` : ''} · ${w.id.slice(0, 8)}`,
-        };
-      });
+      const runCleanupFlow = async () => {
+        let scan;
+        try {
+          scan = await modal.busy('windows', 'Scanning for leftover windows and dead records…', (signal) =>
+            runCommsCleanup({ mode: 'scan', signal }),
+          );
+        } catch (err) {
+          modal.setNotice(err instanceof Error ? err.message : String(err), 'error');
+          return;
+        }
+        const orphans = Array.isArray(scan.orphanedLive) ? scan.orphanedLive : [];
+        const stale = Array.isArray(scan.staleDead) ? scan.staleDead : [];
+        const broken = Array.isArray(scan.brokenLinks) ? scan.brokenLinks : [];
+        const total = orphans.length + stale.length + broken.length;
+        if (total === 0) {
+          modal.setNotice('Everything looks clean — no leftover windows or broken records.', 'success');
+          return;
+        }
+        const cleanupActions = [{ id: 'cancel', label: 'Cancel' }];
+        if (orphans.length > 0) {
+          cleanupActions.push({ id: 'close_orphans', label: 'Close leftovers & tidy up' });
+          if (callerId) cleanupActions.push({ id: 'takeover_orphans', label: 'Take them over here' });
+        }
+        if (stale.length > 0 || broken.length > 0) {
+          cleanupActions.push({ id: 'prune_only', label: 'Tidy dead records only' });
+        }
+        modal.clearNotice();
+        const picked = await modal.showReader({
+          tab: 'windows',
+          breadcrumb: 'Windows › Clean Up Leftovers',
+          subtitle: `${orphans.length} open without boss · ${stale.length + broken.length} stale/broken`,
+          text: buildCleanupScanText(scan),
+          actions: cleanupActions,
+          allowTabSwitch: false,
+          escLabel: 'Cancel',
+        });
+        if (picked.type !== 'action' || picked.actionId === 'cancel') return;
+        const mode = picked.actionId;
+        const busyMsg =
+          mode === 'close_orphans'
+            ? `Closing ${orphans.length} leftover window(s) and tidying records…`
+            : mode === 'takeover_orphans'
+              ? `Taking over ${orphans.length} leftover window(s) into this chat…`
+              : 'Clearing dead records and repairing links…';
+        try {
+          const result = await modal.busy('windows', busyMsg, (signal) =>
+            runCommsCleanup({ mode, toOwnerId: callerId, signal }),
+          );
+          if (mode === 'takeover_orphans' && Array.isArray(result.takenOver) && result.takenOver.length > 0) {
+            onTakenOver?.(result.takenOver);
+          }
+          await refresh('windows', 'Refreshing live windows…');
+          const parts = [];
+          if (result.closed?.length) parts.push(`closed ${result.closed.length} leftover window(s)`);
+          if (result.takenOver?.length) parts.push(`took over ${result.takenOver.length} leftover window(s)`);
+          if (result.prunedCount) parts.push(`cleared ${result.prunedCount} dead record(s)`);
+          if (result.repairedCount) parts.push(`repaired ${result.repairedCount} link(s)`);
+          modal.setNotice(
+            parts.length > 0 ? `Cleanup done: ${parts.join(', ')}.` : 'Cleanup done.',
+            'success',
+          );
+        } catch (err) {
+          modal.setNotice(err instanceof Error ? err.message : String(err), 'error');
+        }
+      };
+
+      const ls = snapshot.windows.leftoverSummary || {};
+      const leftoverCount = (ls.orphanedLiveCount || 0) + (ls.staleDeadCount || 0) + (ls.brokenLinkCount || 0);
+      const hasManagedWindows = snapshot.windows.items.some((w) => w.managed);
+
+      const items = [
+        ...(leftoverCount > 0
+          ? [
+              {
+                id: 'action:cleanup',
+                kind: 'cleanup',
+                badge: '⚠',
+                badgeTone: 'warning',
+                label: `${leftoverCount} leftover item(s) need cleanup — press Enter`,
+                detail: `${ls.orphanedLiveCount || 0} open without boss · ${(ls.staleDeadCount || 0) + (ls.brokenLinkCount || 0)} dead/broken`,
+              },
+            ]
+          : []),
+        ...snapshot.windows.items.map((w) => {
+          const stateText =
+            w.status === 'online'
+              ? w.managed
+                ? '● Online'
+                : '● External'
+              : w.managed
+                ? '○ Disconnected (managed)'
+                : '○ Saved offline';
+          const squadTag = w.squad ? `Squad: ${w.squad}` : 'Solo';
+          const ownerTag = ownershipPhrase(w);
+          return {
+            id: `win:${w.id}`,
+            kind: 'window',
+            win: w,
+            badge: runtimeTag(w.runtime),
+            badgeTone: w.runtime === 'pi' ? 'accent' : 'success',
+            label: `${w.name || w.id.slice(0, 8)} · ${stateText}`,
+            detail: `${ownerTag ? `${ownerTag} · ` : ''}${squadTag}${w.cwd ? ` · ${w.cwd}` : ''}`,
+          };
+        }),
+        ...(hasManagedWindows
+          ? [
+              {
+                id: 'action:close-all',
+                kind: 'close-all',
+                badge: '×',
+                badgeTone: 'warning',
+                label: 'Close all managed windows (global)',
+                detail: 'Closes all managed Pi & Antigravity windows; chat history stays saved',
+              },
+            ]
+          : []),
+      ];
 
       const onlineCount = snapshot.windows.items.filter((w) => w.status === 'online').length;
       const offlineCount = snapshot.windows.items.length - onlineCount;
       const subtitle = winErr
         ? 'Press r to retry'
-        : `${onlineCount} open now · ${offlineCount} saved offline · Press Enter on a window to wake or close`;
+        : `${onlineCount} open now · ${offlineCount} saved offline · Press Enter on a window, or c to clean up`;
 
       const res = await modal.selectView({
         tab: 'windows',
         viewKey: 'windows',
         subtitle,
         items,
-        allowSearch: items.length > 0,
+        allowSearch: snapshot.windows.items.length > 0,
         allowTabSwitch: true,
         allowRefresh: true,
+        allowCleanup: snapshot.windows.available && !snapshot.windows.error,
       });
 
       if (res.type === 'tab') {
@@ -425,10 +567,48 @@ async function runModalSession(modal, { cwd, initialTab, initialAll }) {
         }
         continue;
       }
+      if (res.type === 'cleanup' || (res.type === 'select' && res.item?.kind === 'cleanup')) {
+        await runCleanupFlow();
+        continue;
+      }
+      if (res.type === 'select' && res.item?.kind === 'close-all') {
+        const ok = await modal.promptConfirm({
+          tab: 'windows',
+          breadcrumb: 'Windows › Close All (Global)',
+          message:
+            'Close ALL managed Pi & Antigravity windows across every squad?\n\nSaved conversation history stays intact so any teammate can be woken later.',
+          confirmLabel: 'Close all windows',
+        });
+        if (ok) {
+          try {
+            const closed = await modal.busy('windows', 'Closing all managed windows…', (signal) =>
+              runCommsWindowAction('stop', '--all', undefined, process.env, signal),
+            );
+            await refresh('windows', 'Refreshing live windows…');
+            const n = Array.isArray(closed.stopped) ? closed.stopped.length : 0;
+            modal.setNotice(`Closed ${n} managed window(s).`, 'success');
+          } catch (err) {
+            modal.setNotice(err instanceof Error ? err.message : String(err), 'error');
+          }
+        }
+        continue;
+      }
       if (res.type === 'select' && res.item?.win) {
         const w = res.item.win;
         const label = w.name || w.id.slice(0, 8);
+        const canTakeOver = Boolean(callerId && w.id !== callerId && w.ownership !== 'mine' && w.ownership !== 'self');
+        const squadPeers = w.squadDir
+          ? snapshot.windows.items.filter((item) => item.squadDir === w.squadDir && item.id !== callerId)
+          : w.squad
+            ? snapshot.windows.items.filter((item) => item.squad === w.squad && item.id !== callerId)
+            : [];
         const actions = [];
+        if (canTakeOver) {
+          actions.push({ id: 'takeover', label: 'Take over here' });
+          if (w.squad && squadPeers.length > 1) {
+            actions.push({ id: 'takeover-squad', label: `Take over "${w.squad}" squad` });
+          }
+        }
         if (w.status !== 'online') {
           if (w.managed) actions.push({ id: 'stop', label: 'Close window' });
           actions.push({ id: 'wake', label: 'Wake window' });
@@ -437,9 +617,11 @@ async function runModalSession(modal, { cwd, initialTab, initialAll }) {
         }
         actions.push({ id: 'back', label: 'Back' });
 
+        const ownerLine = ownershipPhrase(w) || 'Unknown';
         const infoText = [
           `Name:    ${label}`,
           `App:     ${w.runtime === 'pi' ? 'Pi' : 'Antigravity'}`,
+          `Owner:   ${ownerLine}`,
           `Status:  ${w.status === 'online' ? (w.managed ? 'Online (managed window)' : 'Online (external window — close directly in its terminal)') : w.managed ? 'Disconnected / starting (managed)' : 'Saved offline (reopen with memory intact)'}`,
           `Team:    ${w.squad ? `Squad "${w.squad}" (seat: ${w.role})` : 'Solo teammate'}`,
           ...(w.cwd ? [`Folder:  ${w.cwd}`] : []),
@@ -456,7 +638,23 @@ async function runModalSession(modal, { cwd, initialTab, initialAll }) {
           allowTabSwitch: false,
         });
 
-        if (detailRes.type === 'action' && detailRes.actionId === 'wake') {
+        if (detailRes.type === 'action' && (detailRes.actionId === 'takeover' || detailRes.actionId === 'takeover-squad')) {
+          const isSquadMove = detailRes.actionId === 'takeover-squad';
+          const targets = isSquadMove ? squadPeers.map((p) => p.id) : [w.id];
+          const moveLabel = isSquadMove ? `whole "${w.squad}" squad (${targets.length} teammates)` : label;
+          try {
+            const moved = await modal.busy('windows', `Taking over ${moveLabel}…`, (signal) =>
+              runCommsTakeover({ targets, toOwnerId: callerId, signal }),
+            );
+            if (Array.isArray(moved.takenOver) && moved.takenOver.length > 0) {
+              onTakenOver?.(moved.takenOver);
+            }
+            await refresh('windows', 'Refreshing live windows…');
+            modal.setNotice(`Took over ${moveLabel} into this chat.`, 'success');
+          } catch (err) {
+            modal.setNotice(err instanceof Error ? err.message : String(err), 'error');
+          }
+        } else if (detailRes.type === 'action' && detailRes.actionId === 'wake') {
           try {
             await modal.busy('windows', `Waking ${label} (${w.runtime === 'pi' ? 'Pi' : 'Antigravity'})…`, (signal) =>
               runCommsWindowAction('wake', w.id, w.runtime, process.env, signal),
@@ -702,8 +900,12 @@ export default function piSquadsExtension(pi) {
       }
 
       if (ctx.hasUI && typeof ctx.ui?.custom === 'function' && (!ctx.mode || ctx.mode === 'tui')) {
+        const callerId = typeof ctx.sessionManager?.getSessionId === 'function' ? ctx.sessionManager.getSessionId() : undefined;
+        const onTakenOver = (items) => {
+          pi.events?.emit?.('pi-comms:approve-taken-over', { items });
+        };
         await openCaptainModal(ctx, (modal) =>
-          runModalSession(modal, { cwd, initialTab, initialAll: showAllProjects }),
+          runModalSession(modal, { cwd, initialTab, initialAll: showAllProjects, callerId, onTakenOver }),
         );
         return;
       }

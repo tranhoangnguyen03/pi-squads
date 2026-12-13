@@ -853,3 +853,169 @@ if (args[0] === 'windows' && args[1] === 'wake') {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Pi /squads modal Windows tab supports leftover banner, Take over here, Take over squad, and c Clean up', async () => {
+  const { root, home, wsA: ws } = makeTempEnv();
+  const selfId = '44444444-4444-4444-8444-444444444400';
+  const uOrphan1 = '44444444-4444-4444-8444-444444444401';
+  const uOrphan2 = '44444444-4444-4444-8444-444444444402';
+  const callsLog = path.join(root, 'lineage-modal-calls.jsonl');
+  const fakeComms = path.join(root, 'fake-pi-comms-lineage.mjs');
+
+  fs.writeFileSync(
+    fakeComms,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'windows' && args[1] === 'list') {
+  console.log(JSON.stringify({
+    ok: true,
+    brokerOnline: true,
+    leftoverSummary: { orphanedLiveCount: 1, staleDeadCount: 1, brokenLinkCount: 0 },
+    peers: [
+      { id: ${JSON.stringify(uOrphan1)}, name: 'alpha.backend', runtime: 'pi', status: 'online', managed: true, ownership: 'orphan', ownerName: 'yesterday-main', cwd: ${JSON.stringify(ws)} },
+      { id: ${JSON.stringify(uOrphan2)}, name: 'alpha.designer', runtime: 'agy', status: 'offline', managed: false, ownership: 'orphan', ownerName: 'yesterday-main', cwd: ${JSON.stringify(ws)} },
+    ],
+  }));
+  process.exit(0);
+}
+if (args[0] === 'windows' && args[1] === 'takeover') {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'taken_over',
+    newOwnerId: ${JSON.stringify(selfId)},
+    takenOver: [
+      { id: ${JSON.stringify(uOrphan1)}, name: 'alpha.backend', runtime: 'pi', status: 'online', autoApproveEligible: true, revoked: false },
+      { id: ${JSON.stringify(uOrphan2)}, name: 'alpha.designer', runtime: 'agy', status: 'offline', autoApproveEligible: false, revoked: false },
+    ],
+  }));
+  process.exit(0);
+}
+if (args[0] === 'windows' && args[1] === 'cleanup') {
+  const mode = args.find((a) => a.startsWith('--mode='))?.slice('--mode='.length) || 'scan';
+  if (mode === 'scan') {
+    console.log(JSON.stringify({
+      ok: true,
+      action: 'cleanup',
+      mode: 'scan',
+      orphanedLive: [{ id: ${JSON.stringify(uOrphan1)}, name: 'alpha.backend', runtime: 'pi', previousOwnerName: 'yesterday-main' }],
+      staleDead: [{ runtime: 'pi', launchId: 'dead-1', name: 'crashed-bot' }],
+      brokenLinks: [],
+      activeProtectedCount: 2,
+    }));
+    process.exit(0);
+  }
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'cleanup',
+    mode,
+    closed: mode === 'close_orphans' ? [{ id: ${JSON.stringify(uOrphan1)}, name: 'alpha.backend', runtime: 'pi' }] : [],
+    takenOver: [],
+    prunedCount: 1,
+    repairedCount: 0,
+    activeProtectedCount: 2,
+  }));
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  fs.chmodSync(fakeComms, 0o755);
+
+  const prevCommsBin = process.env.PI_COMMS_BIN;
+  const prevSquadsHome = process.env.PI_SQUADS_HOME;
+  process.env.PI_COMMS_BIN = fakeComms;
+  process.env.PI_SQUADS_HOME = home;
+
+  try {
+    await execCli(['prepare', 'alpha', 'backend:backend-engineer', 'designer:product-designer', `--cwd=${ws}`, '--json'], home);
+    await execCli(['bind', 'alpha', `backend=${uOrphan1}`, `designer=${uOrphan2}`, `--cwd=${ws}`, '--json'], home);
+
+    const { default: piSquadsExt } = await import('../extensions/pi-squads.mjs');
+    const commands = new Map();
+    const emitted = [];
+    piSquadsExt({
+      registerCommand: (name, def) => commands.set(name, def),
+      events: { emit: (ev, payload) => emitted.push({ ev, payload }) },
+    });
+    const squadsCmd = commands.get('squads');
+
+    const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+    const waitFor = async (pred, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await flush(15);
+      }
+      throw new Error('Timed out waiting for modal state');
+    };
+
+    await squadsCmd.handler('windows', {
+      cwd: ws,
+      hasUI: true,
+      mode: 'tui',
+      sessionManager: { getSessionId: () => selfId },
+      ui: {
+        notify: () => {},
+        custom: (factory) =>
+          new Promise((resolve, reject) => {
+            const tui = { requestRender() {}, terminal: { rows: 28 } };
+            const theme = { fg: (_t, text) => text };
+            const keys = { matches: (d, k) => k === 'tui.select.cancel' && d === '\x1b' };
+            const comp = factory(tui, theme, keys, resolve);
+            const screen = () => comp.render(92).join('\n');
+            void (async () => {
+              await waitFor(() => comp.mode === 'list' && comp.tab === 'windows');
+              // Leftover banner appears automatically at top of Windows tab
+              assert.match(screen(), /leftover item\(s\) need cleanup/);
+              assert.match(screen(), /No boss \(was yesterday-main\)/);
+
+              // Press 'c' -> opens Clean Up Leftovers card with Cancel selected first
+              comp.handleInput('c');
+              await waitFor(() => comp.mode === 'reader' && comp.breadcrumb.includes('Clean Up Leftovers'));
+              assert.equal(comp.readerActionIdx, 0); // Cancel-first
+              assert.match(screen(), /Active teams \(2 window\(s\)\) will NOT be touched/);
+              comp.handleInput('\x1b[C'); // Right -> Close leftovers & tidy up
+              comp.handleInput('\r');
+              await waitFor(() => comp.mode === 'list' && comp.notice.includes('Cleanup done'));
+
+              // Select alpha.backend (row 1, right below banner) -> Take over "alpha" squad (second button)
+              comp.handleInput('\x1b[B');
+              comp.handleInput('\r');
+              await waitFor(() => comp.mode === 'reader' && comp.breadcrumb.includes('alpha.backend'));
+              assert.match(screen(), /Take over here/);
+              assert.match(screen(), /Take over "alpha" squad/);
+              comp.handleInput('\x1b[C'); // Right -> Take over "alpha" squad
+              comp.handleInput('\r');
+              await waitFor(() => comp.mode === 'list' && comp.notice.includes('Took over whole "alpha" squad'));
+              comp.handleInput('\x1b');
+            })().catch((err) => {
+              comp.dispose?.();
+              reject(err);
+            });
+          }),
+      },
+    });
+
+    const calls = fs.readFileSync(callsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(calls.some((c) => c[0] === 'windows' && c[1] === 'cleanup' && c.includes('--mode=close_orphans')));
+    assert.ok(
+      calls.some(
+        (c) =>
+          c[0] === 'windows' &&
+          c[1] === 'takeover' &&
+          c.includes(`--to=${selfId}`) &&
+          c.includes(`--target=${uOrphan1}`) &&
+          c.includes(`--target=${uOrphan2}`),
+      ),
+    );
+    assert.ok(emitted.some((e) => e.ev === 'pi-comms:approve-taken-over' && e.payload.items.length === 2));
+  } finally {
+    if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
+    else process.env.PI_COMMS_BIN = prevCommsBin;
+    if (prevSquadsHome === undefined) delete process.env.PI_SQUADS_HOME;
+    else process.env.PI_SQUADS_HOME = prevSquadsHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

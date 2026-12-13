@@ -70,25 +70,32 @@ flowchart TD
 
 To unlock full mixed-runtime squads (`Pi→Pi`, `AGY→AGY`, `Pi→AGY`, `AGY→Pi`) and clean machine-readable results for `pi-squads` and any future organizer, `pi-comms` **`v0.6.0`** needs only **three small, persona-agnostic additions**:
 
-1. **Symmetric runtime spawning (`comms_peer`):**
-   - Extract the Pi and AGY peer launchers out of `src/adapters/antigravity/` into a shared internal launcher module (cleaning up `pi-comms`'s own repo topology at the same time).
-   - Expose one unified lifecycle tool on **both** Pi and Antigravity:
+1. **Unified symmetric window manager (`comms_windows` — shipped in `v0.6.0`, extended with lineage in `v0.6.1`):**
+   - One unified lifecycle tool on **both** Pi and Antigravity (`comms_windows`), plus unified `pi-comms windows` / `pi-comms cleanup` CLI and `/comms windows` in Pi:
      ```ts
-     comms_peer({
-       runtime: "pi" | "agy",
-       action: "spawn" | "wake" | "list" | "stop",
+     comms_windows({
+       action: "spawn" | "list" | "wake" | "stop" | "takeover" | "cleanup",
+       runtime?: "pi" | "agy", // optional: spawn defaults to caller's runtime; others auto-resolve
+       scope?: "mine" | "all", // for list: agents default to "mine"; "all" is read-only discovery
        name?: string,
        target?: string,
+       targets?: string[],     // for takeover (e.g., all seats of a squad)
+       fromOwner?: string,     // for takeover (move all children of an old/other Main)
+       mode?: "scan" | "close_orphans" | "takeover_orphans" | "prune_only",
        all?: boolean,
        cwd?: string,
        model?: string,
        fresh?: boolean,
-       askPermissions?: boolean, // AGY only; explicitly ignored/disclosed on Pi
+       askPermissions?: boolean, // AGY only; saved on lineage node and preserved on wake
        timeoutSeconds?: number,
      })
      ```
-   - Retain `comms_agy` (Pi) and `comms_pi` (AGY) as thin backward-compatible aliases.
-   - Preserve exact existing consent semantics: auto-approve (`decidePair(peerId, 'remembered')`) fires **only** inside the boss's session-bound adapter when `action === 'spawned'` (never `woken` or `already_online`).
+   - **Lineage-based authority & ownership-implies-approval (`v0.6.1`):**
+     - Persistent `<stateDir>/lineage.json` records `parentId`, `permissionMode`, and explicit `revokedParents` across both Pi and Antigravity.
+     - Agent calls stay strictly inside the caller's own lineage (`spawn` dedup, default `list`, `wake`, `stop`, and `stop all: true`), preventing cross-squad collisions.
+     - Ownership implies remembered chat approval (on `spawn`, `takeover`, and seamless `/clear` / `/new` carry-over), except when the human explicitly revoked that pair.
+     - Crossing a lineage boundary (`takeover` or mutating `cleanup`) always requires a host-enforced native human final-approval prompt (Pi `ctx.ui.select` cancel-first dialog; Antigravity `PreToolUse` `force_ask`).
+     - Antigravity hooks ignore child subagents (`rootConversationId !== conversationId`) so spawning helper subagents never hijacks or fences the root chat.
 
 2. **Structured MCP output (`structuredContent`):**
    - Update [mcp.ts](file:///Users/davidus-tranus/Github/pi-comms/src/adapters/antigravity/mcp.ts#L510-L517) so lifecycle and messaging tools return typed `structuredContent` alongside human-readable `content` text:
@@ -238,10 +245,11 @@ Delivered as a thin **state/brief CLI** (`pi-squads`) plus matching **skill pack
 
 | Phase | Repo | Scope | Exit Evidence |
 |---|---|---|---|
-| **Phase 0** | `pi-comms` | Push `feat/visible-peer-launchers` (`85b7182`), pass CI (including `windows-latest`), merge & publish **`v0.5.0`** | Green CI on macOS/Linux/Windows + published `0.5.0` |
-| **Phase 1** | `pi-squads` | Scaffold `/Users/davidus-tranus/Github/pi-squads`, commit `docs/ARCHITECTURE.md`, build v0.1 pure file/manifest CLI + starter experts + Pi & AGY skills | End-to-end manual walkthrough on `v0.5.0` (AGY boss → 2 Pi experts: `assemble` → work → `park` → `regroup` → `swap`) |
-| **Phase 2** | `pi-comms` | **`v0.6.0`**: extract shared launcher core, add symmetric `comms_peer` (`Pi→Pi` & `AGY→AGY`), add MCP `structuredContent` | Mixed-runtime squad E2E (Pi boss fielding Pi+AGY squad; AGY boss fielding Pi+AGY squad) |
-| **Phase 3** | `pi-squads` | Wire `pi-squads` to `comms_peer` + `structuredContent`; add `formations/*.json` presets | Mixed-runtime squad `assemble` / `park` / `regroup` verified from both Pi and AGY |
+| **Phase 0** | `pi-comms` | Push `feat/visible-peer-launchers`, pass CI, merge & ship **`v0.5.0`** | **Done** (`PR #50`) |
+| **Phase 1** | `pi-squads` | Scaffold `pi-squads`, commit `docs/ARCHITECTURE.md`, build v0.1 pure file/manifest CLI + starter experts + Pi & AGY skills | **Done** |
+| **Phase 2** | `pi-comms` | **`v0.6.0`**: unified `comms_windows` (`Pi↔Pi`, `AGY↔AGY`, `Pi↔AGY`), `pi-comms` CLI, `/comms windows`, runtime badges, MCP `structuredContent` | **Done** (`PR #51`) |
+| **Phase 3** | `pi-squads` | Captain's 4-tab front door (`/squads` floating Pi modal, `/pi-squads:squads`, terminal TUI), Guide & Glossary, custom experts, wired to `comms_windows` | **Done** |
+| **Phase 3.5** | `pi-comms` + `pi-squads` | **`v0.6.1`**: lineage-based squad segregation, ownership-implies-approval, zero-nag `/clear` & `/new` carry-over, Main-guided & `/squads` **Take over** + **Clean up** (with native final approval), and Antigravity subagent hook fix | **In progress / verified locally** |
 
 ---
 
