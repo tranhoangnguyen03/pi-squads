@@ -119,6 +119,19 @@ To unlock full mixed-runtime squads (`Pi→Pi`, `AGY→AGY`, `Pi→AGY`, `AGY→
 - **No** inline prompt text in CLI argv (if system-prompt passthrough is ever added in v0.7+, it must be file-path-only and persisted on the managed peer record so `wake` re-applies it).
 - **No** transitive/sibling approvals in v0.1 (`boss ↔ child` does not grant `child-1 ↔ child-2`; coordinate through the boss until intra-squad mesh consent is explicitly designed).
 
+### Platform Capability Matrix (Single Source of Truth — Pi vs Antigravity)
+
+> **Design invariant for all future features:** **Chat-first is the universal contract; Pi's floating modal is an extra cockpit on top.** Every new capability MUST work cleanly via Main in plain English (using `comms_windows` + `pi-squads` CLI) so Antigravity users are never locked out.
+
+| Dimension | Pi (`pi`) | Antigravity (`agy`) | Developer / UX Contract |
+| --- | --- | --- | --- |
+| **Captain's View UI** | Interactive floating modal (`/squads`: tabs `1–4`, search, arrow keys, `c` cleanup hotkey, Cancel-first pickers) | Static plain-English snapshot card printed in chat (`/pi-squads:squads`) | Never reference Pi-only keys (`c`, arrow keys) in Antigravity skills or prompts; AGY Main acts as the interactive UI by offering 2–4 plain-English next steps after every snapshot. |
+| **Human confirmation on `takeover` & mutating `cleanup`** | Host-enforced Cancel-first `ctx.ui.select` inside `pi-comms` Pi extension | Host-enforced native tool prompt via `PreToolUse` returning `{"decision":"force_ask"}` | Agents preview what will change in 1 plain-English sentence, then call the tool directly — never ask for separate chat consent before triggering the host prompt. |
+| **Connection opt-in** | Automatic on session start | Opt-in per manually opened chat (`/pi-comms:comms-connect`); spawned AGY teammates auto-connect | AGY skills check `comms_status` first and guide unconnected manual chats to `/pi-comms:comms-connect`. |
+| **Message delivery timing** | Can deliver / steer live mid-turn | Queues incoming peer mail until current turn ends (`Stop` hook) | AGY Main must finish its turn after async dispatch so queued replies arrive; set timing expectations with the user rather than polling or resending. |
+| **Session reset (`/new` vs `/clear`)** | Pi tears down & reloads extension runtime on `/new`, passing `event.reason === "new"` and `event.previousSessionFile` | Antigravity fires `SessionStart` with new `conversationId` (`rootConversationId === conversationId`; subagents ignored) | Both silently carry direct children and non-revoked approvals forward while clearing Main's own conversation memory; Pi reads `previousSessionFile`'s JSONL header so reload never loses the old ID. |
+| **Minimum version contract** | `pi-squads` requires `pi-comms >= 0.6.1` | Same (`pi-comms >= 0.6.1` CLI & AGY plugin) | `pi-squads doctor` and `queryCommsWindows` detect older CLIs (e.g., pre-0.6.0 `unexpected argument "windows"`) and show detected/required versions + exact upgrade commands instead of raw errors. |
+
 ---
 
 ## 4. `pi-squads` v0.1 Specification (Greenfield Repo)

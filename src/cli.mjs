@@ -9,6 +9,7 @@ import {
   GUIDE_DATA,
   renderAdminView,
   renderGuideTab,
+  runDoctorCheck,
   runInteractiveAdmin,
 } from './admin.mjs';
 import { canonicalizeWorkspace, getPackageRoot, getSquadsHome } from './paths.mjs';
@@ -29,7 +30,8 @@ const HELP_TEXT = `pi-squads — Captain's front door for assembling, parking, a
 Captain's View & Guide:
   pi-squads                                Open the interactive 4-tab Captain's View (in a terminal)
   pi-squads admin [squads|experts|windows|guide|all] [--all] [--cwd <dir>] [--json]
-  pi-squads guide [--json]                 Plain-English glossary, 3-step quick start, and cheat sheet
+  pi-squads guide [--json]                 Plain-English glossary, 30-second starter test, and cheat sheet
+  pi-squads doctor [--cwd <dir>] [--json]  Check pi-comms version, connectivity, and plugin readiness
 
 Experts & Formations:
   pi-squads experts [--cwd <dir>] [--json]
@@ -328,6 +330,27 @@ export async function runCli(argv, io = DEFAULT_IO) {
     if (cmd === 'guide' || cmd === 'tutorial' || cmd === 'glossary') {
       writeOut(io, jsonMode, { guide: GUIDE_DATA }, renderGuideTab(null));
       return 0;
+    }
+
+    if (cmd === 'doctor' || cmd === 'check') {
+      const report = runDoctorCheck({ cwd });
+      const lines = [
+        `pi-squads doctor — ${report.ready ? 'READY' : 'ACTION NEEDED'}`,
+        '',
+        `• pi-comms CLI:      ${report.piComms.found ? `${report.piComms.version ? `v${report.piComms.version}` : 'version unknown'} (${report.piComms.path})` : 'NOT FOUND'}`,
+        `• Compatibility:     ${report.piComms.compatible ? `OK (>= v${report.minPiCommsVersion})` : `Needs v${report.minPiCommsVersion}+`}`,
+        `• Live broker:       ${report.piComms.brokerOnline ? `online (${report.piComms.windowCount} window(s))` : 'not running yet (starts automatically when a chat connects)'}`,
+        `• Antigravity:       pi-comms ${report.antigravity.commsPluginInstalled ? `${report.antigravity.commsPluginVersion ? `v${report.antigravity.commsPluginVersion}` : 'installed'}${report.antigravity.commsPluginCompatible ? ' (OK)' : ' (OUTDATED)'}` : 'not installed'} · pi-squads ${report.antigravity.squadsPluginInstalled ? 'installed' : 'not installed'}`,
+        `• Squad storage:     ${report.squadsHome}`,
+      ];
+      if (report.issues.length > 0) {
+        lines.push('', 'Fixes needed:');
+        for (const issue of report.issues) lines.push(`  - ${issue}`);
+      } else {
+        lines.push('', 'Try this 30-second test with Main:', `  "${report.starterPrompt}"`);
+      }
+      writeOut(io, jsonMode, report, lines.join('\n'));
+      return report.ready ? 0 : 1;
     }
 
     if (cmd === 'expert') {

@@ -8,6 +8,7 @@ import {
   runCommsCleanup,
   runCommsTakeover,
   runCommsWindowAction,
+  STARTER_PROMPT,
 } from '../src/admin.mjs';
 import { openCaptainModal } from './captain-modal.mjs';
 
@@ -32,11 +33,22 @@ function runtimeTag(rt) {
 }
 
 function buildGuideReaderText() {
-  const lines = ['KEY TERMS (plain English)', ''];
+  const lines = [
+    'TRY IT IN 30 SECONDS (copy & send to Main)',
+    '',
+    `  "${GUIDE_DATA.starterPrompt}"`,
+    '',
+    'PI VS ANTIGRAVITY',
+    '',
+  ];
+  for (const note of GUIDE_DATA.platformNotes || []) {
+    lines.push(`• ${note}`);
+  }
+  lines.push('', 'KEY TERMS (plain English)', '');
   for (const t of GUIDE_DATA.terms) {
     lines.push(`• ${t.term}: ${t.meaning}`);
   }
-  lines.push('', 'TRY YOUR FIRST TEAM IN 3 STEPS', '');
+  lines.push('', 'QUICK START', '');
   GUIDE_DATA.quickStart.forEach((step, idx) => {
     lines.push(`${idx + 1}. ${step}`);
   });
@@ -206,7 +218,7 @@ async function runModalSession(modal, { cwd, initialTab, initialAll, callerId, o
 
       const subtitle =
         items.length === 0
-          ? `${showAllProjects ? 'All projects' : `Project: ${snapshot.projectName}`} · Say to Main: "Assemble a squad called demo with Designer and Backend"`
+          ? `${showAllProjects ? 'All projects' : `Project: ${snapshot.projectName}`} · Try: "${STARTER_PROMPT}"`
           : showAllProjects
             ? `Scope: All projects (${items.length} squads)`
             : `Project: ${snapshot.projectName} (${items.length} squads)`;

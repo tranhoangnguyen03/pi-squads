@@ -33,7 +33,22 @@ Research across modern multi-agent teams (blackboard systems, Claude Code Agent 
 
 ---
 
-## All 8 Expected Use-Case Scenarios
+## First 3 Minutes (Onboarding on Pi & Antigravity)
+
+1. **Check setup & versions:** Run `pi-squads doctor` in a terminal to confirm `pi-comms >= 0.6.1` and your plugins are ready (if anything is outdated, it prints the exact upgrade command).
+2. **Connect Main:**
+   - **On Pi:** Connects automatically when you open Pi.
+   - **On Antigravity:** In a manually opened Main chat, run `/pi-comms:comms-connect` once (spawned teammates connect automatically).
+3. **Run the 30-second starter test** — copy-paste this to Main:
+   > *"Walk me through opening one teammate, asking them to say hello and report their folder, then closing them cleanly."*
+   - You'll see a real teammate window open, reply with zero nagging prompts, and close cleanly.
+4. **Know the one UI difference:**
+   - **On Pi:** `/squads` opens an interactive floating dashboard (tabs `1–4`, arrow keys, `c` to clean up), and you can also just talk to Main.
+   - **On Antigravity:** `/pi-squads:squads` prints a read-only snapshot card in chat—then just tell Main what to do next in plain English. Confirmations use Antigravity's native tool-approval prompt, and incoming teammate replies arrive when Main finishes its turn.
+
+---
+
+## All 10 Expected Use-Case Scenarios
 
 ### Scenario 1: Assemble a brand-new squad
 **You say to Main (in Pi or Antigravity):**

@@ -27,8 +27,14 @@ Always pass `--cwd "<target-workspace>"` if your shell's working directory diffe
 
 ## Workflows
 
-### 1. Show Captain's View, Experts, Formations, or Guide
-- Show the formatted cards directly: `pi-squads admin [squads|experts|windows|guide|all] --cwd "<workspace>"`
+### 1. Show Captain's View, Experts, Formations, Guide, or 30-Second Starter Test
+- Show the formatted cards directly: `pi-squads admin [squads|experts|windows|guide|all] --cwd "<workspace>"` (or point the user to `/squads` for Pi's interactive floating modal).
+- Check setup & versions: `pi-squads doctor --cwd "<workspace>" --json`.
+- **30-second first-teammate walkthrough** (when the user asks *"Walk me through opening one teammate, asking them to say hello and report their folder, then closing them cleanly"* or asks for a quick intro):
+  1. Confirm `comms_windows` is available (`pi-comms >= 0.6.1`).
+  2. Spawn one named teammate (`comms_windows({ action: "spawn", name: "starter-helper", cwd: "<workspace>" })`).
+  3. Ask it via `comms_ask` (no edits) to reply with its name and current folder, and show the real reply to the user.
+  4. Close `starter-helper` only (`comms_windows({ action: "stop", target: "<peerId>" })`) and confirm it closed cleanly.
 - Or inspect structured lists: `pi-squads experts --json`, `pi-squads formations --json`, `pi-squads guide --json`.
 - Create a custom expert: `pi-squads create-expert <id> --title "<Title>" --runtime <pi|agy> --summary "<Summary>" --json`.
 

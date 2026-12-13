@@ -454,7 +454,8 @@ if (args[0] === 'windows' && args[1] === 'list') {
     assert.match(allView.stdout, /Squad: checkout/);
     assert.match(allView.stdout, /Solo teammate/);
     assert.match(allView.stdout, /KEY TERMS \(plain English\)/);
-    assert.match(allView.stdout, /TRY YOUR FIRST TEAM IN 3 STEPS/);
+    assert.match(allView.stdout, /TRY IT IN 30 SECONDS/);
+    assert.match(allView.stdout, /QUICK START/);
 
     // 2. JSON snapshot includes live reconciled seats & enriched windows
     const snapRes = await execCli(['admin', 'squads', `--cwd=${wsA}`, '--json'], home);
@@ -1016,6 +1017,73 @@ if (args[0] === 'windows' && args[1] === 'cleanup') {
     else process.env.PI_COMMS_BIN = prevCommsBin;
     if (prevSquadsHome === undefined) delete process.env.PI_SQUADS_HOME;
     else process.env.PI_SQUADS_HOME = prevSquadsHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('pi-squads doctor and compatibility check explain pre-0.6.1 pi-comms clearly and show starter prompt', async () => {
+  const { root, home, wsA: ws } = makeTempEnv();
+  const oldDir = path.join(root, 'old-pi-comms');
+  const oldDist = path.join(oldDir, 'dist', 'antigravity');
+  fs.mkdirSync(oldDist, { recursive: true });
+  fs.writeFileSync(path.join(oldDir, 'package.json'), JSON.stringify({ name: 'pi-comms', version: '0.4.4' }));
+  const oldBin = path.join(oldDist, 'cli.js');
+  fs.writeFileSync(
+    oldBin,
+    `#!/usr/bin/env node
+console.error('Error: unexpected argument "windows".\\nPrompts are read only from -p/--print, -i/--prompt-interactive, or stdin.');
+process.exit(1);
+`,
+    'utf8',
+  );
+  fs.chmodSync(oldBin, 0o755);
+
+  const newDir = path.join(root, 'new-pi-comms');
+  const newDist = path.join(newDir, 'dist', 'antigravity');
+  fs.mkdirSync(newDist, { recursive: true });
+  fs.writeFileSync(path.join(newDir, 'package.json'), JSON.stringify({ name: 'pi-comms', version: '0.6.1' }));
+  const newBin = path.join(newDist, 'pi-comms.js');
+  fs.writeFileSync(
+    newBin,
+    `#!/usr/bin/env node
+console.log(JSON.stringify({ ok: true, brokerOnline: true, peers: [], leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 } }));
+`,
+    'utf8',
+  );
+  fs.chmodSync(newBin, 0o755);
+
+  const prevCommsBin = process.env.PI_COMMS_BIN;
+  const prevHome = process.env.HOME;
+  try {
+    process.env.HOME = root; // Isolate from host ~/.gemini plugins
+    process.env.PI_COMMS_BIN = oldBin;
+    const badRes = await execCli(['doctor', `--cwd=${ws}`, '--json'], home);
+    assert.equal(badRes.code, 1);
+    const badJson = JSON.parse(badRes.stdout);
+    assert.equal(badJson.ready, false);
+    assert.equal(badJson.piComms.version, '0.4.4');
+    assert.match(badJson.piComms.error, /Outdated pi-comms detected \(v0\.4\.4/);
+    assert.match(badJson.piComms.error, /v0\.6\.1\+/);
+    assert.match(badJson.piComms.error, /pi install npm:pi-comms/);
+    assert.doesNotMatch(badJson.piComms.error, /Prompts are read only/);
+
+    process.env.PI_COMMS_BIN = newBin;
+    const goodRes = await execCli(['doctor', `--cwd=${ws}`, '--json'], home);
+    assert.equal(goodRes.code, 0);
+    const goodJson = JSON.parse(goodRes.stdout);
+    assert.equal(goodJson.ready, true);
+    assert.equal(goodJson.piComms.version, '0.6.1');
+    assert.match(goodJson.starterPrompt, /Walk me through opening one teammate/);
+
+    const emptyCard = await execCli(['admin', 'squads', `--cwd=${ws}`], home);
+    assert.equal(emptyCard.code, 0);
+    assert.match(emptyCard.stdout, /30-second test/);
+    assert.match(emptyCard.stdout, /Walk me through opening one teammate/);
+  } finally {
+    if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
+    else process.env.PI_COMMS_BIN = prevCommsBin;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

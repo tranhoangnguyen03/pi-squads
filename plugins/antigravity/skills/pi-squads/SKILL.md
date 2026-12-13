@@ -7,7 +7,16 @@ description: Assemble, inspect, park, regroup, add, or retire mixed-runtime team
 
 `pi-squads` keeps squad rosters, shared charters, and expert briefs privately under `~/.pi-squads/` (never dirtying the user's Git repo or SharePoint/cloud-synced working folder). **This live Antigravity boss session always calls `pi-comms` MCP tools directly** so fresh-spawn auto-approval and broker consent stay intact.
 
-Users can also open the **Captain's 4-tab Admin View** anytime with **`/pi-squads:squads`** (or ask to see their squads, experts, windows, or plain-English guide).
+Users can also inspect their **Captain's View snapshot cards** anytime with **`/pi-squads:squads`** (or ask to see their squads, experts, windows, or plain-English guide).
+
+## Antigravity UI Overlay — You Are the Interactive UI
+
+Antigravity has no floating interactive modal API, so **this Main agent is the Captain's interactive cockpit**:
+- **Never suggest Pi-only shortcuts** (do not tell an Antigravity user to press arrow keys, `c`, or use a Pi floating menu).
+- **After showing any `/pi-squads:squads` snapshot card,** always follow up with 2–4 concrete next actions in plain English (for example: start a team, take over a leftover window, clean up leftovers, or run the 30-second starter test when empty).
+- **Never ask twice before Take over or Clean up:** Preview what will move or close in one plain-English sentence, then invoke `comms_windows` (`takeover` or mutating `cleanup`) directly—Antigravity's native tool-approval prompt (`PreToolUse` `force_ask`) handles final confirmation.
+- **Set turn-end timing expectations:** On Antigravity, incoming teammate replies arrive once Main finishes its current turn. Dispatch async work and finish your turn (letting the user know replies will arrive at turn-end) rather than polling or resending because a teammate looks quiet.
+- **Compatibility & connection pre-check:** If `pi-squads admin windows` reports an outdated or missing `pi-comms` CLI, run `pi-squads doctor --cwd "<workspace>"` and relay the plain-English upgrade/fix steps directly. If `comms_status` reports `enabled: false`, invite the user to run `/pi-comms:comms-connect` once.
 
 ## Finding the `pi-squads` CLI
 Use `pi-squads` if it is on `$PATH`. Otherwise, try these bundled paths relative to this loaded `SKILL.md` in order:
@@ -27,8 +36,14 @@ Always pass `--cwd "<target-workspace>"` if the shell working directory differs 
 
 ## Workflows
 
-### 1. Show Captain's View, Experts, Formations, or Guide
-- Render the formatted cards: `pi-squads admin [squads|experts|windows|guide|all] --cwd "<workspace>"`
+### 1. Show Captain's View, Experts, Formations, Guide, or 30-Second Starter Test
+- Render snapshot cards: `pi-squads admin [squads|experts|windows|guide|all] --cwd "<workspace>"` (then add 2–4 plain-English next steps—never tell an Antigravity user to press Pi-only keys).
+- Check setup & versions: `pi-squads doctor --cwd "<workspace>" --json`.
+- **30-second first-teammate walkthrough** (when the user asks *"Walk me through opening one teammate, asking them to say hello and report their folder, then closing them cleanly"* or asks for a quick intro):
+  1. Verify `pi-comms >= 0.6.1` (`pi-squads doctor`) and `comms_status` (`connected: true`; if `enabled: false`, ask them to run `/pi-comms:comms-connect` first).
+  2. Spawn one named teammate (`comms_windows({ action: "spawn", name: "starter-helper", cwd: "<workspace>" })`) on an available runtime.
+  3. Ask it via `comms_ask` (no edits) to reply with its name and current folder, and show the real reply to the user.
+  4. Preview closing `starter-helper` only, call `comms_windows({ action: "stop", target: "<peerId>" })`, and confirm it closed cleanly.
 - Or inspect structured data: `pi-squads experts --json`, `pi-squads formations --json`, `pi-squads guide --json`.
 - Create a custom expert: `pi-squads create-expert <id> --title "<Title>" --runtime <pi|agy> --summary "<Summary>" --json`.
 

@@ -13,7 +13,17 @@ const execFileAsync = promisify(execFile);
 const CARD_WIDTH = 70;
 const INNER_WIDTH = CARD_WIDTH - 4;
 
+export const MIN_PI_COMMS_VERSION = '0.6.1';
+
+export const STARTER_PROMPT =
+  'Walk me through opening one teammate, asking them to say hello and report their folder, then closing them cleanly.';
+
 export const GUIDE_DATA = {
+  starterPrompt: STARTER_PROMPT,
+  platformNotes: [
+    'Pi: Interactive floating Captain\'s View (/squads with tabs 1–4, arrow keys, c to clean up) + plain-English chat. Connects automatically.',
+    'Antigravity: /squads prints a read-only snapshot card in chat—then just tell Main what to do in plain English. Manual chats connect once via /pi-comms:comms-connect; teammate replies arrive when Main finishes its turn.',
+  ],
   terms: [
     {
       term: 'Main',
@@ -61,18 +71,20 @@ export const GUIDE_DATA = {
     },
   ],
   quickStart: [
-    'Say to Main: "Assemble a squad called demo with a Product Designer and Backend Engineer."',
-    'Say to Main: "Have Designer sketch the flow and Backend audit the API in parallel."',
-    'End of day: "Park demo" — then days later: "Regroup demo; today we build promo codes."',
+    `30-second test: "${STARTER_PROMPT}"`,
+    'Start a team: "Assemble a squad called demo with a Product Designer and Backend Engineer."',
+    'Work in parallel: "Have Designer sketch the flow and Backend audit the API."',
+    'Wrap up & return: "Park demo" — then days later: "Regroup demo; today we build promo codes."',
   ],
   cheatSheet: [
-    { goal: 'Open this Captain\'s View', say: '"Show my squads, experts, and guide"', shortcut: '/squads (Pi) · pi-squads' },
+    { goal: 'Open this Captain\'s View', say: '"Show my squads, experts, and guide"', shortcut: '/squads (Pi modal · Antigravity snapshot)' },
+    { goal: 'Check setup & versions', say: '"Check if my squad setup is ready"', shortcut: 'pi-squads doctor' },
     { goal: 'Start a named team', say: '"Assemble squad checkout with Designer + Backend"', shortcut: 'pi-squads prepare ...' },
     { goal: 'Open one quick helper', say: '"Open a Pi reviewer in this folder"', shortcut: 'pi-comms windows spawn' },
     { goal: 'Send parallel work', say: '"Have Designer sketch X and Backend audit Y"', shortcut: '(Main stays free to chat)' },
     { goal: 'Steer one teammate', say: 'Click their terminal window and type directly', shortcut: '(They update Main)' },
-    { goal: 'Take over a leftover or other chat\'s teammate', say: '"Take over yesterday\'s checkout squad" or "Take over helper from Chat A"', shortcut: '/squads → Windows → Take over here' },
-    { goal: 'Clean up leftover windows', say: '"Clean up leftover windows"', shortcut: '/squads → Windows → press c · pi-comms cleanup' },
+    { goal: 'Take over a leftover or other chat\'s teammate', say: '"Take over yesterday\'s checkout squad" or "Take over helper from Chat A"', shortcut: 'Ask Main (or Pi /squads → Windows)' },
+    { goal: 'Clean up leftover windows', say: '"Clean up leftover windows"', shortcut: 'Ask Main · Pi /squads → c · pi-comms cleanup' },
     { goal: 'Wrap up for the day', say: '"Park checkout"', shortcut: 'pi-squads park checkout' },
     { goal: 'Pick up days later', say: '"Regroup checkout — focus on promo codes"', shortcut: 'pi-squads regroup checkout' },
     { goal: 'Swap or retire a role', say: '"Retire Designer from checkout and add DevOps"', shortcut: 'pi-squads add / retire' },
@@ -187,18 +199,144 @@ function buildCommsSpawnSpec(binPath, args, env = process.env) {
   return { cmd: binPath, argv: args, opts: { env, encoding: 'utf8', windowsHide: true } };
 }
 
-function parseCommsCliError(err) {
+function parseSemver(raw) {
+  const m = String(raw || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+export function isVersionAtLeast(version, minVersion = MIN_PI_COMMS_VERSION) {
+  const a = parseSemver(version);
+  const b = parseSemver(minVersion);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return true;
+}
+
+export function detectPiCommsVersion(binPath) {
+  if (!binPath) return null;
+  let target = binPath;
+  try {
+    target = fs.realpathSync(binPath);
+  } catch {
+    // Keep original path
+  }
+  let dir = path.dirname(target);
+  for (let depth = 0; depth < 5; depth += 1) {
+    const versionFile = path.join(dir, 'VERSION');
+    if (fs.existsSync(versionFile)) {
+      const v = fs.readFileSync(versionFile, 'utf8').trim();
+      if (parseSemver(v)) return v;
+    }
+    const pkgFile = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgFile)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+        if (pkg?.name === 'pi-comms' && parseSemver(pkg.version)) {
+          return String(pkg.version).trim();
+        }
+      } catch {
+        // Continue walking up
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+export function formatCommsCompatError(binPath, rawError) {
+  const text = String(rawError || '').trim();
+  const detected = detectPiCommsVersion(binPath);
+  const looksPreWindowsCli =
+    /unexpected argument ["']?windows["']?/i.test(text) ||
+    /prompts are read only from -p\/--print/i.test(text) ||
+    /unknown (?:sub)?command.*windows/i.test(text);
+  if (looksPreWindowsCli || (detected && !isVersionAtLeast(detected, MIN_PI_COMMS_VERSION))) {
+    const verText = detected ? `v${detected}` : 'an older pre-0.6.1 version';
+    return (
+      `Outdated pi-comms detected (${verText} at ${binPath}; v${MIN_PI_COMMS_VERSION}+ required). ` +
+      `Update Pi: "pi install npm:pi-comms" · Update Antigravity: "pi-comms install" — then restart your chat and retry.`
+    );
+  }
+  return text || 'Unable to read live windows from pi-comms.';
+}
+
+export function runDoctorCheck({ cwd = process.cwd(), env = process.env } = {}) {
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  const bin = resolvePiCommsBin(env);
+  const version = bin ? detectPiCommsVersion(bin) : null;
+  const agyCommsPlugin = path.join(home, '.gemini', 'config', 'plugins', 'pi-comms', 'plugin.json');
+  const agySquadsPlugin = path.join(home, '.gemini', 'config', 'plugins', 'pi-squads', 'plugin.json');
+  let agyCommsVersion = null;
+  if (fs.existsSync(agyCommsPlugin)) {
+    try {
+      agyCommsVersion = JSON.parse(fs.readFileSync(agyCommsPlugin, 'utf8'))?.version || null;
+    } catch {
+      agyCommsVersion = null;
+    }
+  }
+  const winInfo = queryCommsWindows(env);
+  const cliOk = Boolean(bin && !winInfo.error && (!version || isVersionAtLeast(version, MIN_PI_COMMS_VERSION)));
+  const agyCommsInstalled = fs.existsSync(agyCommsPlugin);
+  const agyCommsOk = !agyCommsInstalled || (agyCommsVersion ? isVersionAtLeast(agyCommsVersion, MIN_PI_COMMS_VERSION) : false);
+  const agySquadsInstalled = fs.existsSync(agySquadsPlugin);
+
+  const issues = [];
+  if (!bin) {
+    issues.push(`pi-comms CLI not found. Install v${MIN_PI_COMMS_VERSION}+ via "pi install npm:pi-comms" (Pi) or "pi-comms install" (Antigravity).`);
+  } else if (winInfo.error) {
+    issues.push(winInfo.error);
+  } else if (version && !isVersionAtLeast(version, MIN_PI_COMMS_VERSION)) {
+    issues.push(formatCommsCompatError(bin, ''));
+  }
+  if (agyCommsInstalled && !agyCommsOk) {
+    issues.push(
+      `Antigravity pi-comms plugin is outdated (${agyCommsVersion ? `v${agyCommsVersion}` : 'pre-0.6.1'}; v${MIN_PI_COMMS_VERSION}+ required). Run "pi-comms install" and restart Antigravity.`
+    );
+  }
+
+  return {
+    ready: issues.length === 0,
+    minPiCommsVersion: MIN_PI_COMMS_VERSION,
+    workspace: canonicalizeWorkspace(cwd),
+    squadsHome: getSquadsHome(env),
+    piComms: {
+      found: Boolean(bin),
+      path: bin,
+      version,
+      compatible: cliOk,
+      brokerOnline: Boolean(winInfo.brokerOnline),
+      windowCount: winInfo.peers.length,
+      leftoverSummary: winInfo.leftoverSummary,
+      error: winInfo.error,
+    },
+    antigravity: {
+      commsPluginInstalled: agyCommsInstalled,
+      commsPluginVersion: agyCommsVersion,
+      commsPluginCompatible: agyCommsOk,
+      squadsPluginInstalled: agySquadsInstalled,
+    },
+    issues,
+    starterPrompt: STARTER_PROMPT,
+  };
+}
+
+function parseCommsCliError(err, binPath) {
   const stdout = typeof err?.stdout === 'string' ? err.stdout.trim() : '';
   if (stdout) {
     try {
       const parsed = JSON.parse(stdout);
-      if (parsed?.error?.message) return parsed.error.message;
+      if (parsed?.error?.message) return formatCommsCompatError(binPath, parsed.error.message);
     } catch {
       // Fall through to stderr / error message
     }
   }
   const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
-  return stderr || (err instanceof Error ? err.message : String(err));
+  return formatCommsCompatError(binPath, stderr || (err instanceof Error ? err.message : String(err)));
 }
 
 function execPiCommsSync(binPath, args, env = process.env, timeoutMs = 10_000) {
@@ -266,7 +404,7 @@ export function queryCommsWindows(env = process.env, { callerId } = {}) {
       brokerOnline: false,
       peers: [],
       leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
-      error: parseCommsCliError(err),
+      error: parseCommsCliError(err, bin),
     };
   }
 }
@@ -293,7 +431,7 @@ export async function queryCommsWindowsAsync(env = process.env, signal, { caller
       brokerOnline: false,
       peers: [],
       leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
-      error: parseCommsCliError(err),
+      error: parseCommsCliError(err, bin),
     };
   }
 }
@@ -503,7 +641,12 @@ export function renderSquadsTab(snapshot, { interactive = false } = {}) {
   if (snapshot.squads.length === 0) {
     lines.push(boxLine('No squads yet in this project.'));
     lines.push(boxLine(''));
-    lines.push(boxLine('Say to Main:'));
+    lines.push(boxLine('First time? Try this 30-second test with Main:'));
+    for (const wrapped of wrapLines(`"${STARTER_PROMPT}"`, INNER_WIDTH - 2)) {
+      lines.push(boxLine(`  ${wrapped}`));
+    }
+    lines.push(boxLine(''));
+    lines.push(boxLine('Or start a team right away:'));
     lines.push(boxLine('  "Assemble a squad called demo with Designer and Backend"'));
   } else {
     snapshot.squads.forEach((sq, idx) => {
@@ -596,7 +739,8 @@ export function renderWindowsTab(snapshot, { interactive = false } = {}) {
 
   if (!snapshot.windows.available) {
     lines.push(boxLine('pi-comms was not found on this machine yet.'));
-    lines.push(boxLine('Install pi-comms (>= 0.6.0) to see and control windows here.'));
+    lines.push(boxLine(`Install pi-comms (>= ${MIN_PI_COMMS_VERSION}) to see and control windows here:`));
+    lines.push(boxLine('  Pi: pi install npm:pi-comms · Antigravity: pi-comms install'));
   } else if (snapshot.windows.error) {
     lines.push(boxLine('Could not read live windows from pi-comms:'));
     for (const errLine of wrapLines(snapshot.windows.error, INNER_WIDTH - 2)) {
@@ -608,7 +752,11 @@ export function renderWindowsTab(snapshot, { interactive = false } = {}) {
         `No windows open or saved (${snapshot.windows.brokerOnline ? 'connected' : 'none running yet'}).`
       )
     );
-    lines.push(boxLine('Ask Main to assemble a squad or open a teammate window.'));
+    lines.push(boxLine(''));
+    lines.push(boxLine('Try this 30-second test with Main:'));
+    for (const wrapped of wrapLines(`"${STARTER_PROMPT}"`, INNER_WIDTH - 2)) {
+      lines.push(boxLine(`  ${wrapped}`));
+    }
   } else {
     const online = snapshot.windows.items.filter((w) => w.status === 'online');
     const offline = snapshot.windows.items.filter((w) => w.status !== 'online');
@@ -674,7 +822,28 @@ export function renderWindowsTab(snapshot, { interactive = false } = {}) {
 }
 
 export function renderGuideTab(_snapshot, { interactive = false } = {}) {
-  const lines = [boxTop(), boxLine(tabHeader('guide')), boxSep(), boxLine('KEY TERMS (plain English)')];
+  const lines = [
+    boxTop(),
+    boxLine(tabHeader('guide')),
+    boxSep(),
+    boxLine('TRY IT IN 30 SECONDS (say to Main)'),
+  ];
+  for (const wrapped of wrapLines(`"${GUIDE_DATA.starterPrompt}"`, INNER_WIDTH - 2)) {
+    lines.push(boxLine(`  ${wrapped}`));
+  }
+
+  lines.push(boxLine(''));
+  lines.push(boxLine('PI VS ANTIGRAVITY'));
+  for (const note of GUIDE_DATA.platformNotes || []) {
+    const wrapped = wrapLines(note, INNER_WIDTH - 4);
+    lines.push(boxLine(`  • ${wrapped[0]}`));
+    for (const extra of wrapped.slice(1)) {
+      lines.push(boxLine(`    ${extra}`));
+    }
+  }
+
+  lines.push(boxLine(''));
+  lines.push(boxLine('KEY TERMS (plain English)'));
 
   for (const item of GUIDE_DATA.terms) {
     const wrapped = wrapLines(item.meaning, INNER_WIDTH - 14);
@@ -685,7 +854,7 @@ export function renderGuideTab(_snapshot, { interactive = false } = {}) {
   }
 
   lines.push(boxLine(''));
-  lines.push(boxLine('TRY YOUR FIRST TEAM IN 3 STEPS'));
+  lines.push(boxLine('QUICK START'));
   GUIDE_DATA.quickStart.forEach((step, i) => {
     const wrapped = wrapLines(step, INNER_WIDTH - 5);
     lines.push(boxLine(`  ${i + 1}. ${wrapped[0]}`));
@@ -709,7 +878,7 @@ export function renderGuideTab(_snapshot, { interactive = false } = {}) {
     boxLine(
       interactive
         ? '[1-4] Switch tab   [q] Quit'
-        : 'Open anytime: /squads (in Pi) or pi-squads (in terminal)'
+        : 'Pi: /squads modal · Antigravity: /squads snapshot + ask Main'
     )
   );
   lines.push(boxBottom());
