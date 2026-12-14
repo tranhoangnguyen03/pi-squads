@@ -21,21 +21,25 @@ Your single Captain's front door for assembling, viewing, parking, regrouping, t
 
 ### Pi
 ```sh
-pi install /path/to/pi-squads   # or npm:pi-squads once published
+pi install npm:pi-squads
 ```
 Pi automatically loads both the **`/squads`** interactive Captain's View extension (`extensions/pi-squads.mjs`) and the `pi-squads` skill (`skills/pi-squads/SKILL.md`).
 
 ### Antigravity (`agy`)
 Install the self-contained Antigravity plugin (includes `/pi-squads:squads`, `pi-squads` skill, `bin/`, `src/`, and `catalog/`):
 ```sh
-node /path/to/pi-squads/bin/pi-squads.mjs install-agy
+npx pi-squads install-agy
 ```
 This installs to `~/.gemini/config/plugins/pi-squads` by default (use `--target <dir>` for an isolated test home).
 
 ### Optional global CLI
 ```sh
-npm install -g /path/to/pi-squads
+npm install -g pi-squads
 ```
+
+## Publishing a release
+
+Update `version` in `package.json` and publish a GitHub Release tagged `v<version>` at that commit. `.github/workflows/publish.yml` tests the tagged source on Node 24 and publishes the package to npm using trusted publishing. Stable releases use `latest`; prereleases use `next`.
 
 ## First 3 Minutes (Onboarding)
 
