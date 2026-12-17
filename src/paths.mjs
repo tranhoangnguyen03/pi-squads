@@ -181,6 +181,22 @@ export function getProjectMemoryDir(cwd = process.cwd(), env = process.env) {
   return path.join(getProjectDir(cwd, env), 'memory');
 }
 
+export function getProjectOverridesDir(cwd = process.cwd(), env = process.env) {
+  return path.join(getProjectDir(cwd, env), 'overrides');
+}
+
+export function getProjectFormationsDir(cwd = process.cwd(), env = process.env) {
+  return path.join(getProjectDir(cwd, env), 'formations');
+}
+
+export function getHousePlaybookPath(env = process.env) {
+  return path.join(getSquadsHome(env), 'house-playbook.md');
+}
+
+export function getGuidesDir(env = process.env) {
+  return path.join(getSquadsHome(env), 'guides');
+}
+
 export function reconnectProjectMemory({ cwd = process.cwd(), targetProjectKey, env = process.env }) {
   const cleanTarget = String(targetProjectKey || '').trim();
   if (!cleanTarget || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(cleanTarget)) {

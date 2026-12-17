@@ -1926,3 +1926,231 @@ console.log(JSON.stringify({
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+
+test('v0.2b: House Playbook, 4-block frozen brief, partial worktree Project Overrides, empty replace, and copied on-demand guides', async () => {
+  const { root, home } = makeTempEnv();
+  const mainRepo = path.join(root, 'w2-main');
+  const wtRepo = path.join(root, 'w2-wt');
+  fs.mkdirSync(mainRepo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: mainRepo, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: mainRepo, stdio: 'pipe' });
+  fs.writeFileSync(path.join(mainRepo, 'index.js'), 'export const x = 1;\n', 'utf8');
+  execFileSync('git', ['add', 'index.js'], { cwd: mainRepo, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo, stdio: 'pipe' });
+  execFileSync('git', ['worktree', 'add', '-b', 'feat-w2', wtRepo], { cwd: mainRepo, stdio: 'pipe' });
+
+  try {
+    // 1. Configure House Playbook (MUST Rules + House Defaults)
+    const pbRes = JSON.parse(
+      (
+        await execCli(
+          [
+            'playbook',
+            'set',
+            '--must=Never push production secrets',
+            '--default=Prefer small reversible diffs',
+            '--json',
+          ],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(pbRes.ok, true);
+    assert.equal(pbRes.playbook.mustRules.length, 1);
+    assert.equal(pbRes.playbook.houseDefaults.length, 1);
+
+    // 2. Create a global deeper guide and link it via structured partial Project Override (plus add quality, clear limits with empty replace!)
+    const guidesDir = path.join(home, 'guides');
+    fs.mkdirSync(guidesDir, { recursive: true });
+    const guideFile = path.join(guidesDir, 'api-checklist.md');
+    fs.writeFileSync(guideFile, '# API Checklist v1\n- Check idempotency keys.\n', 'utf8');
+
+    const badOv = await execCli(
+      ['override-expert', 'backend-engineer', '--section=unknownKey', '--action=add', '--item=nope', `--cwd=${mainRepo}`, '--json'],
+      home,
+    );
+    assert.equal(badOv.code, 1);
+    assert.match(badOv.stdout, /Unknown section key/i);
+
+    await execCli(
+      [
+        'override-expert',
+        'backend-engineer',
+        '--section=quality',
+        '--action=add',
+        '--item=Prefer PostgreSQL migrations with rollback scripts',
+        `--cwd=${mainRepo}`,
+        '--json',
+      ],
+      home,
+    );
+    await execCli(
+      ['override-expert', 'backend-engineer', '--section=limits', '--action=replace', `--cwd=${mainRepo}`, '--json'],
+      home,
+    );
+    await execCli(
+      [
+        'override-expert',
+        'backend-engineer',
+        '--section=guides',
+        '--action=add',
+        '--item=When designing APIs -> api-checklist',
+        '--runtime=agy',
+        '--model=gemini-4-neon',
+        `--cwd=${mainRepo}`,
+        '--json',
+      ],
+      home,
+    );
+
+    // 3. Prepare in LINKED WORKTREE wtRepo -> inherits Project Override, detects MUST conflict, drops incompatible model on runtime switch, copies guide!
+    const prep = JSON.parse(
+      (
+        await execCli(
+          [
+            'prepare',
+            'api-revamp',
+            'backend:backend-engineer',
+            '--goal=Push production secrets to test endpoint',
+            '--done-when=Tests green',
+            '--out-of-bounds=Do not edit billing tables',
+            '--runtime=backend=pi',
+            `--cwd=${wtRepo}`,
+            '--json',
+          ],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(prep.ok, true);
+    assert.equal(prep.playbookConflicts.length, 1, 'conflicting mission goal must surface House MUST rule conflict');
+    assert.equal(prep.modelCompatibilityNotes.length, 1, 'switching agy -> pi must drop incompatible inherited agy model');
+    assert.equal(prep.spawnSpecs[0].model, undefined);
+
+    // Verify exact 4-block frozen brief order + empty replace cleared inherited Limits + added Quality kept + guide pointer (not inline)
+    const brief = fs.readFileSync(prep.spawnSpecs[0].frozenBriefPath, 'utf8');
+    const idxMust = brief.indexOf('## 1. House MUST Rules');
+    const idxMission = brief.indexOf("## Today's Mission Brief");
+    const idxSpec = brief.indexOf('## Specialist Operating Contract');
+    const idxDefaults = brief.indexOf('## House Defaults');
+    assert.ok(idxMust !== -1 && idxMission > idxMust && idxSpec > idxMission && idxDefaults > idxSpec, 'frozen brief must preserve exact 4-block order');
+    assert.match(brief, /Prefer PostgreSQL migrations with rollback scripts/);
+    assert.doesNotMatch(brief, /## Limits & Escalate When/, 'empty replace must remove inherited Limits section completely');
+    assert.doesNotMatch(brief, /API Checklist v1/, 'on-demand deeper guide must NOT be preloaded inline');
+
+    // Verify copied guide snapshot is isolated from later global guide edits
+    const copiedGuide = prep.copiedGuidesByRole.backend[0].copiedPath;
+    assert.equal(fs.existsSync(copiedGuide), true);
+    assert.ok(brief.includes(copiedGuide));
+    fs.writeFileSync(guideFile, '# API Checklist v2 — MUTATED\n', 'utf8');
+    assert.match(fs.readFileSync(copiedGuide, 'utf8'), /API Checklist v1/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.2b: selection index, field tip cap, retired fallback suppression, custom Team Presets & expanded doctor checks', async () => {
+  const { root, home, wsA: ws } = makeTempEnv();
+  const prevCommsBin = process.env.PI_COMMS_BIN;
+  const prevHome = process.env.HOME;
+
+  const commsPkgDir = path.join(root, 'comms-pkg');
+  fs.mkdirSync(path.join(commsPkgDir, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(commsPkgDir, 'package.json'), JSON.stringify({ name: 'pi-comms', version: '0.6.1' }));
+  const commsBin = path.join(commsPkgDir, 'bin', 'pi-comms');
+  fs.writeFileSync(
+    commsBin,
+    `#!/usr/bin/env node
+console.log(JSON.stringify({ ok: true, brokerOnline: true, peers: [], leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 } }));
+`,
+    'utf8',
+  );
+  fs.chmodSync(commsBin, 0o755);
+
+  try {
+    process.env.HOME = root;
+    process.env.PI_COMMS_BIN = commsBin;
+
+    // 1. Progressive selection index returns compact pickMe metadata without body
+    const idxRes = JSON.parse((await execCli(['experts', '--index', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.equal(idxRes.ok, true);
+    assert.equal(idxRes.experts.length, 6);
+    const be = idxRes.experts.find((e) => e.id === 'backend-engineer');
+    assert.equal(be.group, 'engineering');
+    assert.match(be.pickMe, /API contracts/i);
+    assert.equal(be.body, undefined);
+
+    // 2. Field tips cap at 5 (bundled backend-engineer starts with 1 tip -> 4 more succeed, 6th hits cap without silent eviction!)
+    for (let i = 1; i <= 4; i += 1) {
+      const addRes = await execCli(['add-tip', 'backend-engineer', `Tip number ${i}`, `--cwd=${ws}`, '--json'], home);
+      assert.equal(addRes.code, 0, addRes.stdout);
+    }
+    const overCap = await execCli(['add-tip', 'backend-engineer', 'Tip number 5 (over cap)', `--cwd=${ws}`, '--json'], home);
+    assert.equal(overCap.code, 2);
+    const overJson = JSON.parse(overCap.stdout);
+    assert.equal(overJson.atCap, true);
+    assert.equal(overJson.existingTips.length, 5);
+
+    // 3. Custom Team Preset stores pure seat IDs (zero copied prose)
+    const cf = JSON.parse(
+      (
+        await execCli(
+          ['create-formation', 'api-core', 'backend:backend-engineer', 'reviewer:security-reviewer', '--description=API + Sec', `--cwd=${ws}`, '--json'],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(cf.ok, true);
+    const presetRaw = JSON.parse(fs.readFileSync(cf.formation.filePath, 'utf8'));
+    assert.equal(presetRaw.seats.length, 2);
+    assert.equal(presetRaw.seats[0].body, undefined);
+
+    // 4. Retire bundled specialist -> fallback suppressed, excluded from list, blocks launching preset!
+    const ret = JSON.parse((await execCli(['retire-expert', 'security-reviewer', '--reason=Paused', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.equal(ret.expert.status, 'retired');
+
+    const activeList = JSON.parse((await execCli(['experts', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.ok(!activeList.experts.some((e) => e.id === 'security-reviewer'), 'retired bundled starter must not fall back into active list');
+
+    const blockedLaunch = await execCli(['prepare', 'sec-team', '--formation=api-core', `--cwd=${ws}`, '--json'], home);
+    assert.equal(blockedLaunch.code, 1);
+    assert.match(JSON.parse(blockedLaunch.stdout).error.message, /retired specialist "security-reviewer"/i);
+
+    // 5. Expanded doctor catches retired preset refs, malformed overrides, and oversized recipes!
+    const ovDir = path.join(home, 'projects', resolveProjectIdentity(ws, { PI_SQUADS_HOME: home }).projectKey, 'overrides');
+    fs.mkdirSync(ovDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(ovDir, 'frontend-engineer.json'),
+      JSON.stringify({ expert: 'frontend-engineer', sections: { badSection: { action: 'add', items: ['x'] } } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(home, 'experts', 'huge-expert.md'),
+      `---\nid: huge-expert\ntitle: Huge\nruntime: pi\n---\n${'A'.repeat(6500)}\n`,
+      'utf8',
+    );
+
+    const docRes = await execCli(['doctor', `--cwd=${ws}`, '--json'], home);
+    assert.equal(docRes.code, 1);
+    const doc = JSON.parse(docRes.stdout);
+    assert.equal(doc.ready, false);
+    assert.equal(doc.catalogHealth.ok, false);
+    assert.ok(doc.catalogHealth.issues.some((i) => /unknown section key "badSection"/i.test(i)));
+    assert.ok(doc.catalogHealth.warnings.some((w) => /oversized/i.test(w)));
+    assert.ok(doc.catalogHealth.warnings.some((w) => /retired specialist "security-reviewer"/i.test(w)));
+
+    // Restore retired specialist -> preset launches cleanly again!
+    await execCli(['restore-expert', 'security-reviewer', `--cwd=${ws}`, '--json'], home);
+    const goodLaunch = JSON.parse((await execCli(['prepare', 'sec-team', '--formation=api-core', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.equal(goodLaunch.ok, true);
+    assert.equal(goodLaunch.spawnSpecs.length, 2);
+  } finally {
+    if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
+    else process.env.PI_COMMS_BIN = prevCommsBin;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

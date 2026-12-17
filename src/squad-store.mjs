@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveExpert } from './experts.mjs';
-import { resolveFormation } from './formations.mjs';
+import { resolveExpert, resolveGuideFile } from './experts.mjs';
+import { resolveFormation, validateFormation } from './formations.mjs';
 import { withFileLock, writeJsonAtomic } from './locks.mjs';
 import { normalizeArea, queryProjectMemory, recordLessons, recordLooseEnds } from './memory.mjs';
+import { detectMustRuleConflicts, loadHousePlaybook } from './playbook.mjs';
 import {
   canonicalizeWorkspace,
   captureCheckoutEvidence,
@@ -223,6 +224,86 @@ export function findConflictingPeerClaim(peerId, currentSquadDir, currentRole, e
   return null;
 }
 
+/**
+ * Separate App & Model Launch Priority + Cross-App Compatibility Guard (Part 3):
+ *   Per-seat CLI -> Launch-wide CLI -> Preset seat -> Project override -> Global/Starter specialist -> Default.
+ * If the final runtime differs from the runtime where an inherited model was defined (and the user did not
+ * pass an explicit CLI --model), drop the incompatible inherited model and report a clear note.
+ */
+function resolveSeatRuntimeAndModel({
+  role,
+  req = {},
+  expert,
+  perSeatRuntime,
+  launchRuntime,
+  perSeatModel,
+  launchModel,
+}) {
+  const runtime = normalizeRuntime(
+    perSeatRuntime ?? launchRuntime ?? req.runtime ?? expert.overrideRuntime ?? expert.runtime ?? 'pi',
+    `seat "${role}"`
+  );
+
+  let model;
+  let modelDefinedForRuntime;
+  let explicitCliModel = false;
+
+  if (perSeatModel) {
+    model = perSeatModel;
+    explicitCliModel = true;
+  } else if (launchModel) {
+    model = launchModel;
+    explicitCliModel = true;
+  } else if (req.model) {
+    model = req.model;
+    modelDefinedForRuntime = req.runtime || expert.runtime;
+  } else if (expert.overrideModel) {
+    model = expert.overrideModel;
+    modelDefinedForRuntime = expert.overrideRuntime || expert.runtime;
+  } else if (expert.model) {
+    model = expert.model;
+    modelDefinedForRuntime = expert.modelDefinedForRuntime || expert.runtime;
+  }
+
+  let compatibilityNote = null;
+  if (model && !explicitCliModel && modelDefinedForRuntime && modelDefinedForRuntime !== runtime) {
+    compatibilityNote = `Dropped inherited model "${model}" (defined for ${modelDefinedForRuntime}) on seat "${role}" because runtime switched to ${runtime}.`;
+    model = undefined;
+  }
+
+  return { runtime, model, compatibilityNote };
+}
+
+/**
+ * Copy any linked on-demand deeper guides into `<squadDir>/guides/` at launch
+ * so later edits to global guides never mutate a running squad (guides remain pointer-only, never preloaded inline).
+ */
+function snapshotSeatGuides(expert, workspace, squadDir, { dryRun = false, env = process.env } = {}) {
+  const rawRefs = [...(expert.refs || []), ...(expert.sections?.guides || [])];
+  const copiedGuides = [];
+  const seenSourcePaths = new Set();
+  const guidesDestDir = path.join(squadDir, 'guides');
+
+  for (const rawRef of rawRefs) {
+    const resolved = resolveGuideFile(rawRef, workspace, env);
+    if (!resolved || seenSourcePaths.has(resolved.sourcePath)) continue;
+    seenSourcePaths.add(resolved.sourcePath);
+    const destName = resolved.fileName;
+    const copiedPath = path.join(guidesDestDir, destName);
+    if (!dryRun) {
+      fs.mkdirSync(guidesDestDir, { recursive: true });
+      fs.copyFileSync(resolved.sourcePath, copiedPath);
+    }
+    copiedGuides.push({
+      label: resolved.label,
+      originalRef: rawRef,
+      sourcePath: resolved.sourcePath,
+      copiedPath,
+    });
+  }
+  return copiedGuides;
+}
+
 export function prepareSquad({
   cwd = process.cwd(),
   squadName,
@@ -263,7 +344,14 @@ export function prepareSquad({
 
     let requestedSeats = [];
     if (formationName) {
-      const formation = resolveFormation(workspace, formationName);
+      const formation = resolveFormation(workspace, formationName, { env });
+      // Stop-on-retired / missing launch guard for Team Presets
+      const formCheck = validateFormation(workspace, formation, { env });
+      if (!formCheck.ok) {
+        throw new Error(
+          `Cannot launch formation "${formationName}": ${formCheck.issues.join(' ')} Restore or replace the specialist before launching.`
+        );
+      }
       requestedSeats = formation.seats.map((s) => ({
         role: validateSlug(s.role, 'role alias'),
         expert: validateSlug(s.expert, 'expert id'),
@@ -291,7 +379,7 @@ export function prepareSquad({
     }
 
     const draftSeats = requestedSeats.map((req) => {
-      const expert = resolveExpert(workspace, req.expert);
+      const expert = resolveExpert(workspace, req.expert, { allowRetired: false, env });
       const role = req.role ?? deriveDefaultRole(expert.id, usedRoles);
       return { req, expert, role };
     });
@@ -307,12 +395,21 @@ export function prepareSquad({
       '--model'
     );
 
+    const housePlaybook = loadHousePlaybook(env);
+    const playbookConflicts = detectMustRuleConflicts(housePlaybook.mustRules, { goal, doneWhen, outOfBounds });
+    const modelCompatibilityNotes = [];
+
     const resolvedSeats = draftSeats.map(({ req, expert, role }) => {
-      const runtime = normalizeRuntime(
-        runtimeByRole.get(role) ?? runtimeOverrides['*'] ?? req.runtime ?? expert.runtime,
-        `seat "${role}"`
-      );
-      const model = modelByRole.get(role) ?? modelOverrides['*'] ?? req.model ?? expert.model;
+      const { runtime, model, compatibilityNote } = resolveSeatRuntimeAndModel({
+        role,
+        req,
+        expert,
+        perSeatRuntime: runtimeByRole.get(role),
+        launchRuntime: runtimeOverrides['*'],
+        perSeatModel: modelByRole.get(role),
+        launchModel: modelOverrides['*'],
+      });
+      if (compatibilityNote) modelCompatibilityNotes.push(compatibilityNote);
       const peerName = `${squadName}.${role}`;
       const notesPath = path.join(squadDir, 'members', `${role}.md`);
       const frozenBriefPath = path.join(squadDir, 'members', `${role}.brief.md`);
@@ -391,7 +488,7 @@ export function prepareSquad({
     }));
 
     if (dryRun) {
-      return { dryRun: true, squad, spawnSpecs, memoryBrief };
+      return { dryRun: true, squad, spawnSpecs, memoryBrief, playbookConflicts, modelCompatibilityNotes };
     }
 
     const isRePrepare = fs.existsSync(manifestPath);
@@ -435,8 +532,11 @@ export function prepareSquad({
       );
     }
 
-    // Resolve once, freeze once: write immutable frozen brief separately from writable personal notebook
+    // Resolve once, freeze once: copy on-demand guides and write immutable frozen brief separately from personal notebook
+    const copiedGuidesByRole = {};
     for (const seat of resolvedSeats) {
+      const copiedGuides = snapshotSeatGuides(seat._expertObj, workspace, squadDir, { dryRun: false, env });
+      if (copiedGuides.length) copiedGuidesByRole[seat.role] = copiedGuides;
       fs.writeFileSync(
         seat.frozenBriefPath,
         renderFrozenSeatBrief({
@@ -451,6 +551,8 @@ export function prepareSquad({
           goal,
           doneWhen,
           outOfBounds,
+          housePlaybook,
+          copiedGuides,
           frozenAt: createdAt,
         }),
         'utf8'
@@ -486,7 +588,7 @@ export function prepareSquad({
     }
     writeJsonAtomic(manifestPath, squad);
 
-    return { dryRun: false, squad, spawnSpecs, memoryBrief };
+    return { dryRun: false, squad, spawnSpecs, memoryBrief, playbookConflicts, modelCompatibilityNotes, copiedGuidesByRole };
   };
 
   return dryRun ? buildPlan() : withSquadLock(squadDir, buildPlan);
@@ -2014,7 +2116,7 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
     }
     const effectiveExpertId = parsed.expert;
     const effectiveRole = role ?? parsed.role;
-    const expert = resolveExpert(squad.workspace, effectiveExpertId);
+    const expert = resolveExpert(squad.workspace, effectiveExpertId, { allowRetired: false, env });
     const usedRoles = new Set(squad.seats.map((s) => s.role));
 
     let resolvedRole;
@@ -2028,8 +2130,14 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
       resolvedRole = deriveDefaultRole(expert.id, usedRoles);
     }
 
-    const resolvedRuntime = normalizeRuntime(runtime ?? expert.runtime, `seat "${resolvedRole}"`);
-    const resolvedModel = model ?? expert.model;
+    const { runtime: resolvedRuntime, model: resolvedModel, compatibilityNote } = resolveSeatRuntimeAndModel({
+      role: resolvedRole,
+      expert,
+      perSeatRuntime: runtime,
+      perSeatModel: model,
+    });
+    const housePlaybook = loadHousePlaybook(env);
+    const copiedGuides = snapshotSeatGuides(expert, squad.workspace, squadDir, { dryRun: false, env });
     const peerName = `${squadName}.${resolvedRole}`;
     const notesPath = path.join(squadDir, 'members', `${resolvedRole}.md`);
     const frozenBriefPath = path.join(squadDir, 'members', `${resolvedRole}.brief.md`);
@@ -2066,6 +2174,8 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
         goal: squad.goal || '',
         doneWhen: squad.doneWhen || '',
         outOfBounds: squad.outOfBounds || '',
+        housePlaybook,
+        copiedGuides,
         frozenAt: now,
       }),
       'utf8'
@@ -2133,7 +2243,7 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
       kickoffText,
     };
 
-    return { squad, seat, spawnSpec };
+    return { squad, seat, spawnSpec, copiedGuides, ...(compatibilityNote ? { modelCompatibilityNote: compatibilityNote } : {}) };
   });
 }
 

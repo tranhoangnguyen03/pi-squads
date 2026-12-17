@@ -44,8 +44,8 @@ Always pass `--cwd "<target-workspace>"` if the shell working directory differs 
   2. Spawn one named teammate (`comms_windows({ action: "spawn", name: "starter-helper", cwd: "<workspace>" })`) on an available runtime.
   3. Ask it via `comms_ask` (no edits) to reply with its name and current folder, and show the real reply to the user.
   4. Preview closing `starter-helper` only, call `comms_windows({ action: "stop", target: "<peerId>" })`, and confirm it closed cleanly.
-- Or inspect structured data: `pi-squads experts --json`, `pi-squads formations --json`, `pi-squads guide --json`.
-- Create a custom expert: `pi-squads create-expert <id> --title "<Title>" --runtime <pi|agy> --summary "<Summary>" --json`.
+- Or inspect structured data: `pi-squads experts --index --json` (compact `id`, `title`, `group`, `pickMe` for fast selection), `pi-squads formations --json`, `pi-squads playbook show --json`, `pi-squads guide --json`.
+- Customize roster: `pi-squads create-expert ...`, `pi-squads override-expert <id> --section <key> --action <add|replace> --item "<text>"`, `pi-squads add-tip <id> "<tip>"` (asks Captain at 5-tip cap — never silently evicts), `pi-squads retire-expert <id>`, `pi-squads playbook set --must ... --default ...`, `pi-squads create-formation <name> <seats...>`.
 
 ### 2. Assemble a squad (no double "go")
 1. Prepare the squad files, frozen briefs (`members/<role>.brief.md`), personal notebooks (`members/<role>.md`), and automatic **Per-Project Memory** lookup (`memoryBrief`):

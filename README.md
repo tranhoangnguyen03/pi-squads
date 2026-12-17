@@ -9,7 +9,11 @@ Your single Captain's front door for assembling, viewing, parking, regrouping, t
 - **Lineage-safe multi-squad work:** Each Main chat owns only the teammates it opened (`pi-comms` lineage), so running two squads in parallel never collides on names or `"close all"`. `/clear` and `/new` clear Main's own conversation memory while silently carrying your squad's windows and non-revoked approvals forward; taking over a leftover squad or cleaning up orphans works by asking Main in plain English (with one native confirmation prompt) — or via Pi's `/squads` → **Windows** shortcuts.
 - **Full mixed-runtime teams:** Lead a mixed Pi + Antigravity squad from either Pi or Antigravity via `comms_windows` — no single-runtime limits.
 - **Private by default (`~/.pi-squads/`):** Never drops hidden files into your Git repo or cloud-synced folders (SharePoint, Dropbox, OneDrive).
-- **Composable experts:** Six built-in specialists (`backend-engineer`, `frontend-engineer`, `product-designer`, `devops-engineer`, `security-reviewer`, `product-marketer`), three ready-made presets (`backend-ship`, `product-design`, `gtm-launch`), and one-command custom experts (`pi-squads create-expert`).
+- **Composable Specialist Roster (`v0.2b`):**
+  - Six upgraded built-in specialists (`backend-engineer`, `frontend-engineer`, `product-designer`, `devops-engineer`, `security-reviewer`, `product-marketer`) with `pickMe` selection metadata and 5 structured sections (`quality`, `limits`, `handback`, `fieldTips`, `guides`).
+  - Optional **House Playbook** (`pi-squads playbook set --must ... --default ...`) with `MUST` rules always on top of every frozen brief and pre-launch conflict surfacing.
+  - **Structured partial Project Overrides** (`pi-squads override-expert ...`) shared across linked Git worktrees (`add` or `replace` per fixed section key; merged once before freezing).
+  - **Custom Team Presets** (`pi-squads create-formation ...`) stored as pure specialist ID lists with stop-on-retired launch guards, copied on-demand deeper guides, cross-app model compatibility checks, and expanded `pi-squads doctor` catalog diagnostics.
 - **Ownership-split shared memory & per-project continuity (`v0.2a`):**
   - `CHARTER.md` — only **Main** updates it (shared goal, mission metadata, agreed decisions, roster, links)
   - `members/<role>.brief.md` (frozen resolved role contract) + `members/<role>.md` (each expert's writable running notebook)
@@ -76,11 +80,16 @@ pi-squads admin experts
 pi-squads admin windows
 pi-squads guide
 
-# Inspect or add experts & presets
-pi-squads experts
+# Inspect, customize, or retire experts, presets & House Playbook
+pi-squads experts --index
 pi-squads expert backend-engineer
-pi-squads create-expert data-analyst --title "Data Analyst" --runtime pi --summary "SQL, metrics, cohort checks"
+pi-squads create-expert data-analyst --title "Data Analyst" --group data --runtime pi --summary "SQL, metrics, cohort checks"
+pi-squads override-expert backend-engineer --section quality --action add --item "Prefer PostgreSQL migrations with rollback scripts"
+pi-squads add-tip backend-engineer "Always verify webhook idempotency keys"
+pi-squads retire-expert product-marketer --reason "Not needed for internal tools"
+pi-squads playbook set --must "Never push to main without Captain approval" --default "Prefer small reversible diffs"
 pi-squads formations
+pi-squads create-formation api-core backend:backend-engineer reviewer:security-reviewer --description "Core API + security review"
 
 # Clean up leftover windows (dry-run preview by default)
 pi-comms cleanup

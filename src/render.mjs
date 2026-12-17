@@ -76,8 +76,12 @@ export function syncCharterRoster(charterContent, seats) {
 
 /**
  * Immutable Frozen Launch Brief (`members/<role>.brief.md`).
- * Resolved once at seat assignment and kept strictly separate from the specialist's
- * writable personal notebook (`members/<role>.md`).
+ * Resolved once at seat assignment in exact 4-block top-to-bottom order:
+ *   1. House MUST Rules (cannot be overridden)
+ *   2. Today's Mission Brief (goal, don't-touch, done-when)
+ *   3. Resolved Effective Specialist (already merged with any Project Override) + copied on-demand guide pointers
+ *   4. House Defaults
+ * Kept strictly separate from the specialist's writable personal notebook (`members/<role>.md`).
  */
 export function renderFrozenSeatBrief({
   squadName,
@@ -91,16 +95,39 @@ export function renderFrozenSeatBrief({
   goal = '',
   doneWhen = '',
   outOfBounds = '',
+  housePlaybook = null,
+  copiedGuides = [],
   frozenAt = new Date().toISOString(),
 }) {
-  const refsSection = expert.refs?.length
-    ? `\n## Suggested References (open on demand)\n${expert.refs.map((r) => `- \`${r}\``).join('\n')}\n`
+  const mustRules = Array.isArray(housePlaybook?.mustRules) ? housePlaybook.mustRules : [];
+  const houseDefaults = Array.isArray(housePlaybook?.houseDefaults) ? housePlaybook.houseDefaults : [];
+
+  const mustBlock = mustRules.length
+    ? `\n## 1. House MUST Rules (Always Active — Cannot Be Overridden)\n${mustRules.map((r) => `- ${r}`).join('\n')}\n`
     : '';
+
   const missionLines = [
     goal ? `- **Goal:** ${goal}` : null,
+    outOfBounds ? `- **Don't touch / Out of bounds:** ${outOfBounds}` : null,
     doneWhen ? `- **Done when:** ${doneWhen}` : null,
-    outOfBounds ? `- **Out of bounds:** ${outOfBounds}` : null,
   ].filter(Boolean);
+  const missionBlock = missionLines.length
+    ? `\n## Today's Mission Brief\n${missionLines.join('\n')}\n`
+    : '';
+
+  const guideLines = [
+    ...copiedGuides.map((g) => `- **${g.label}:** \`${g.copiedPath}\` *(frozen snapshot — open only on demand)*`),
+    ...(expert.refs || [])
+      .filter((r) => !copiedGuides.some((g) => g.originalRef === r))
+      .map((r) => `- \`${r}\` *(open on demand)*`),
+  ];
+  const guidesBlock = guideLines.length
+    ? `\n## On-Demand Deeper Guides (Open Only When Needed)\n${guideLines.join('\n')}\n`
+    : '';
+
+  const defaultsBlock = houseDefaults.length
+    ? `\n## House Defaults (Fallback Working Style)\n${houseDefaults.map((r) => `- ${r}`).join('\n')}\n`
+    : '';
 
   return `# Frozen Launch Brief — ${expert.title} (Seat \`${seat.role}\`, Squad \`${squadName}\`)
 
@@ -109,16 +136,16 @@ export function renderFrozenSeatBrief({
 - **Mission ID:** \`${missionId || squadName}\`
 - **Squad:** \`${squadName}\`
 - **Peer Name:** \`${seat.peerName}\`
-- **Expert Profile:** \`${expert.id}\` (${expert.source})
+- **Expert Profile:** \`${expert.id}\` (${expert.effectiveSource || expert.source})
 - **Checkout:** \`${workspace}\`
 - **Shared Charter (read-only):** \`${charterPath}\`
 - **Personal Notebook (write here):** \`${seat.notesPath || seat.briefPath}\`
 - **Bulletin Board (append-only):** \`${logPath}\`
 - **Shared Deliverables Folder:** \`${artifactsDir}\`
-${missionLines.length ? `\n## Mission Context at Launch\n${missionLines.join('\n')}\n` : ''}
+${mustBlock}${missionBlock}
 ## Specialist Operating Contract
 ${expert.body}
-${refsSection}
+${guidesBlock}${defaultsBlock}
 ## Squad Working Rules
 1. **Re-read this frozen brief and \`CHARTER.md\`** after any compaction or wake before taking action.
 2. **Write only to your personal notebook** (\`${seat.notesPath || seat.briefPath}\`) and drop finished deliverables in \`${artifactsDir}\` (or the workspace path explicitly requested by the Captain/Main).

@@ -2,8 +2,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createExpert, listExperts, resolveExpert } from './experts.mjs';
-import { listFormations } from './formations.mjs';
+import {
+  addExpertTip,
+  createExpert,
+  listExpertSelectionIndex,
+  listExperts,
+  resolveExpert,
+  restoreExpert,
+  retireExpert,
+  upsertProjectOverride,
+} from './experts.mjs';
+import { createFormation, listFormations } from './formations.mjs';
+import { loadHousePlaybook, saveHousePlaybook } from './playbook.mjs';
 import {
   buildAdminSnapshot,
   GUIDE_DATA,
@@ -53,11 +63,17 @@ Captain's View & Guide:
   pi-squads guide [--json]                 Plain-English glossary, 30-second starter test, and cheat sheet
   pi-squads doctor [--cwd <dir>] [--json]  Check pi-comms version, connectivity, and plugin readiness
 
-Experts & Formations:
-  pi-squads experts [--cwd <dir>] [--json]
+Experts, Presets & Playbook:
+  pi-squads experts [--index] [--include-retired] [--cwd <dir>] [--json]
   pi-squads expert <id> [--cwd <dir>] [--json]
-  pi-squads create-expert <id> [--title <name>] [--runtime <pi|agy>] [--summary <text>] [--body <text>] [--workspace] [--cwd <dir>] [--json]
+  pi-squads create-expert <id> [--title <name>] [--group <slug>] [--runtime <pi|agy>] [--summary <text>] [--pick-me <text>] [--body <text>] [--workspace] [--cwd <dir>] [--json]
+  pi-squads retire-expert <id> [--reason <text>] [--cwd <dir>] [--json]
+  pi-squads restore-expert <id> [--cwd <dir>] [--json]
+  pi-squads override-expert <id> [--section <quality|limits|handback|fieldTips|guides> --action <add|replace> [--item <text>]...] [--runtime <pi|agy>] [--model <id>] [--cwd <dir>] [--json]
+  pi-squads add-tip <id> <text> [--scope <project|global>] [--cwd <dir>] [--json]
+  pi-squads playbook [show|set] [--must <rule>]... [--default <rule>]... [--json]
   pi-squads formations [--cwd <dir>] [--json]
+  pi-squads create-formation <name> <role:expert|expert ...> [--description <text>] [--scope <global|project>] [--cwd <dir>] [--json]
 
 Squad Lifecycle:
   pi-squads list [--cwd <dir>] [--all] [--json]
@@ -125,6 +141,12 @@ const VALUE_FLAGS = new Set([
   '--status',
   '--when',
   '--link',
+  '--group',
+  '--pick-me',
+  '--section',
+  '--action',
+  '--scope',
+  '--description',
 ]);
 
 const MULTI_VALUE_FLAGS = new Set([
@@ -134,6 +156,9 @@ const MULTI_VALUE_FLAGS = new Set([
   '--change',
   '--loose-end',
   '--lesson',
+  '--item',
+  '--must',
+  '--default',
 ]);
 
 function splitKeyValue(raw) {
@@ -185,6 +210,18 @@ function parseArgs(argv) {
     }
     if (rawArg === '--closed') {
       flags.closed = true;
+      continue;
+    }
+    if (rawArg === '--index') {
+      flags.index = true;
+      continue;
+    }
+    if (rawArg === '--include-retired') {
+      flags.includeRetired = true;
+      continue;
+    }
+    if (rawArg === '--overwrite') {
+      flags.overwrite = true;
       continue;
     }
     if (rawArg === '--no-live') {
@@ -424,7 +461,12 @@ export async function runCli(argv, io = DEFAULT_IO) {
         `• Live broker:       ${report.piComms.brokerOnline ? `online (${report.piComms.windowCount} window(s))` : 'not running yet (starts automatically when a chat connects)'}`,
         `• Antigravity:       pi-comms ${report.antigravity.commsPluginInstalled ? `${report.antigravity.commsPluginVersion ? `v${report.antigravity.commsPluginVersion}` : 'installed'}${report.antigravity.commsPluginCompatible ? ' (OK)' : ' (OUTDATED)'}` : 'not installed'} · pi-squads ${report.antigravity.squadsPluginInstalled ? 'installed' : 'not installed'}`,
         `• Squad storage:     ${report.squadsHome}`,
+        `• Catalog & presets: ${report.catalogHealth.ok ? 'OK' : `${report.catalogHealth.issues.length} issue(s)`}${report.catalogHealth.playbookExists ? ` · House Playbook (${report.catalogHealth.mustRuleCount} MUST, ${report.catalogHealth.defaultRuleCount} default)` : ''}`,
       ];
+      if (report.warnings?.length > 0) {
+        lines.push('', 'Warnings:');
+        for (const w of report.warnings) lines.push(`  ! ${w}`);
+      }
       if (report.issues.length > 0) {
         lines.push('', 'Fixes needed:');
         for (const issue of report.issues) lines.push(`  - ${issue}`);
@@ -438,11 +480,12 @@ export async function runCli(argv, io = DEFAULT_IO) {
     if (cmd === 'expert') {
       const [expertId] = rest;
       if (!expertId) throw new Error('Usage: pi-squads expert <id> [--cwd <dir>] [--json]');
-      const expert = resolveExpert(cwd, expertId);
+      const expert = resolveExpert(cwd, expertId, { allowRetired: Boolean(flags.includeRetired) });
       const human = [
-        `${expert.title} (${expert.id}) [${expert.runtime === 'pi' ? 'Pi' : 'Antigravity'}] · source: ${expert.source}`,
-        ...(expert.summary ? [`Summary: ${expert.summary}`] : []),
-        `File: ${expert.filePath}`,
+        `${expert.title} (${expert.id}) [${expert.runtime === 'pi' ? 'Pi' : 'Antigravity'}] · group: ${expert.group} · status: ${expert.status} · source: ${expert.effectiveSource || expert.source}`,
+        ...(expert.pickMe ? [`Pick me: ${expert.pickMe}`] : []),
+        ...(expert.summary && expert.summary !== expert.pickMe ? [`Summary: ${expert.summary}`] : []),
+        `File: ${expert.filePath}${expert.overridePath ? ` + override: ${expert.overridePath}` : ''}`,
         '',
         expert.body,
       ].join('\n');
@@ -454,7 +497,7 @@ export async function runCli(argv, io = DEFAULT_IO) {
       const [expertId] = rest;
       if (!expertId) {
         throw new Error(
-          'Usage: pi-squads create-expert <id> [--title <name>] [--runtime <pi|agy>] [--summary <text>] [--body <text>] [--workspace]'
+          'Usage: pi-squads create-expert <id> [--title <name>] [--group <slug>] [--runtime <pi|agy>] [--summary <text>] [--pick-me <text>] [--body <text>] [--workspace]'
         );
       }
       if (flags.hasScopedRuntime) {
@@ -464,8 +507,10 @@ export async function runCli(argv, io = DEFAULT_IO) {
         cwd,
         id: expertId,
         title: flags.title,
+        group: flags.group || 'general',
         runtime: flags.runtime || 'pi',
         summary: flags.summary || '',
+        pickMe: flags.pickMe || '',
         body: flags.body || '',
         scope: flags.workspace ? 'workspace' : 'global',
       });
@@ -478,10 +523,106 @@ export async function runCli(argv, io = DEFAULT_IO) {
       return 0;
     }
 
+    if (cmd === 'retire-expert') {
+      const [expertId] = rest;
+      if (!expertId) throw new Error('Usage: pi-squads retire-expert <id> [--reason <text>] [--cwd <dir>] [--json]');
+      const retired = retireExpert({ cwd, id: expertId, reason: flags.reason || '' });
+      writeOut(io, jsonMode, { expert: retired }, `Retired expert "${retired.id}" (${retired.filePath}) — bundled fallback suppressed.`);
+      return 0;
+    }
+
+    if (cmd === 'restore-expert') {
+      const [expertId] = rest;
+      if (!expertId) throw new Error('Usage: pi-squads restore-expert <id> [--cwd <dir>] [--json]');
+      const restored = restoreExpert({ cwd, id: expertId });
+      writeOut(io, jsonMode, { expert: restored }, `Restored expert "${restored.id}" (status: ${restored.status}).`);
+      return 0;
+    }
+
+    if (cmd === 'override-expert') {
+      const [expertId] = rest;
+      if (!expertId) {
+        throw new Error(
+          'Usage: pi-squads override-expert <id> [--section <quality|limits|handback|fieldTips|guides> --action <add|replace> [--item <text>]...] [--runtime <pi|agy>] [--model <id>]'
+        );
+      }
+      const res = upsertProjectOverride({
+        cwd,
+        expertId,
+        section: flags.section,
+        action: flags.action,
+        items: flags.item || [],
+        runtime: flags.runtime,
+        model: flags.model,
+        status: flags.status,
+      });
+      writeOut(
+        io,
+        jsonMode,
+        res,
+        `Saved project override for "${expertId}" in project ${res.projectKey} (${res.filePath}).`
+      );
+      return 0;
+    }
+
+    if (cmd === 'add-tip') {
+      const [expertId, ...tipWords] = rest;
+      const tipText = tipWords.join(' ').trim() || flags.text || '';
+      if (!expertId || !tipText) {
+        throw new Error('Usage: pi-squads add-tip <expert-id> <tip text> [--scope <project|global>] [--cwd <dir>] [--json]');
+      }
+      const res = addExpertTip({ cwd, expertId, tip: tipText, scope: flags.scope || 'project' });
+      const msg = res.atCap
+        ? res.message
+        : `Added approved field tip to "${expertId}" (${res.scope} scope).`;
+      writeOut(io, jsonMode, res, msg);
+      return res.atCap ? 2 : 0;
+    }
+
+    if (cmd === 'playbook') {
+      const sub = (rest[0] || 'show').toLowerCase();
+      if (sub === 'show') {
+        const pb = loadHousePlaybook();
+        const lines = pb.exists
+          ? [
+              `House Playbook (${pb.filePath})`,
+              '',
+              `MUST Rules (${pb.mustRules.length}):`,
+              ...(pb.mustRules.length ? pb.mustRules.map((r) => `  - ${r}`) : ['  (none)']),
+              '',
+              `House Defaults (${pb.houseDefaults.length}):`,
+              ...(pb.houseDefaults.length ? pb.houseDefaults.map((r) => `  - ${r}`) : ['  (none)']),
+            ]
+          : [`No House Playbook configured yet (${pb.filePath}). Set one with "pi-squads playbook set --must ... --default ...".`];
+        writeOut(io, jsonMode, { playbook: pb }, lines.join('\n'));
+        return 0;
+      }
+      if (sub === 'set') {
+        const pb = saveHousePlaybook({ mustRules: flags.must || [], houseDefaults: flags.default || [] });
+        writeOut(
+          io,
+          jsonMode,
+          { playbook: pb },
+          `Saved House Playbook (${pb.mustRules.length} MUST rule(s), ${pb.houseDefaults.length} default(s)) at ${pb.filePath}.`
+        );
+        return 0;
+      }
+      throw new Error(`Unknown playbook action "${sub}". Use "show" or "set".`);
+    }
+
     if (cmd === 'experts') {
-      const experts = listExperts(cwd).map(({ body, ...meta }) => meta);
+      if (flags.index) {
+        const index = listExpertSelectionIndex(cwd);
+        const lines = index.map(
+          (e) => `- ${e.id} [${e.group}/${e.runtime}] (${e.source}): ${e.title} — ${e.pickMe || e.summary}`
+        );
+        writeOut(io, jsonMode, { home: getSquadsHome(), workspace: cwd, experts: index }, lines.join('\n') || '(no experts)');
+        return 0;
+      }
+      const experts = listExperts(cwd, { includeRetired: Boolean(flags.includeRetired) }).map(({ body, ...meta }) => meta);
       const lines = experts.map(
-        (e) => `- ${e.id} [${e.runtime}] (${e.source}): ${e.title}${e.summary ? ` — ${e.summary}` : ''}`
+        (e) =>
+          `- ${e.id} [${e.runtime}${e.status === 'retired' ? ', retired' : ''}] (${e.effectiveSource || e.source}): ${e.title}${e.summary ? ` — ${e.summary}` : ''}`
       );
       writeOut(io, jsonMode, { home: getSquadsHome(), workspace: cwd, experts }, lines.join('\n') || '(no experts)');
       return 0;
@@ -493,6 +634,37 @@ export async function runCli(argv, io = DEFAULT_IO) {
         (f) => `- ${f.name} (${f.source}): ${f.description} [${f.seats.map((s) => `${s.role}:${s.expert}`).join(', ')}]`
       );
       writeOut(io, jsonMode, { workspace: cwd, formations }, lines.join('\n') || '(no formations)');
+      return 0;
+    }
+
+    if (cmd === 'create-formation') {
+      const [formName, ...seatArgs] = rest;
+      if (!formName || seatArgs.length === 0) {
+        throw new Error(
+          'Usage: pi-squads create-formation <name> <role:expert|expert ...> [--description <text>] [--scope <global|project>] [--overwrite]'
+        );
+      }
+      const seats = seatArgs.map((raw) => {
+        const colonIdx = raw.indexOf(':');
+        if (colonIdx !== -1) {
+          return { role: raw.slice(0, colonIdx).trim(), expert: raw.slice(colonIdx + 1).trim() };
+        }
+        return { role: raw.trim(), expert: raw.trim() };
+      });
+      const created = createFormation({
+        cwd,
+        name: formName,
+        description: flags.description || '',
+        seats,
+        scope: flags.scope || 'global',
+        overwrite: Boolean(flags.overwrite),
+      });
+      writeOut(
+        io,
+        jsonMode,
+        { formation: created },
+        `Saved team preset "${created.name}" (${created.source}, ${created.seats.length} seat(s)) at ${created.filePath}.`
+      );
       return 0;
     }
 
@@ -526,6 +698,12 @@ export async function runCli(argv, io = DEFAULT_IO) {
         `Charter: ${result.squad.charter}`,
         ...(result.memoryBrief && (result.memoryBrief.totalOpenLooseEnds > 0 || result.memoryBrief.totalActiveLessons > 0)
           ? [`Memory (${result.memoryBrief.projectKey}): ${result.memoryBrief.summary}`]
+          : []),
+        ...(result.playbookConflicts?.length
+          ? ['House MUST Rule Conflicts (confirm before launching):', ...result.playbookConflicts.map((c) => `  ! ${c.reason}`)]
+          : []),
+        ...(result.modelCompatibilityNotes?.length
+          ? ['Model Compatibility Notes:', ...result.modelCompatibilityNotes.map((n) => `  - ${n}`)]
           : []),
         ...result.spawnSpecs.map((s) => `- ${s.peerName} (${s.expert}, runtime=${s.runtime}) -> ${s.frozenBriefPath}`),
       ];

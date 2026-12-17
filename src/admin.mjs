@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { listExperts } from './experts.mjs';
-import { listFormations } from './formations.mjs';
+import { auditExpertsAndOverrides, listExperts } from './experts.mjs';
+import { auditFormations, listFormations } from './formations.mjs';
 import { queryProjectMemory } from './memory.mjs';
 import { canonicalizeWorkspace, getSquadsHome, resolveProjectIdentity } from './paths.mjs';
+import { loadHousePlaybook } from './playbook.mjs';
 import { listSquads, readGoalFromCharter, reconcileSquadStatus } from './squad-store.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -65,6 +66,14 @@ export const GUIDE_DATA = {
     {
       term: 'Loose End',
       meaning: 'A deliberate follow-up item saved in your project memory (never silently resurrected once marked done or dropped).',
+    },
+    {
+      term: 'House Playbook',
+      meaning: 'Optional global MUST rules (always on top of every brief) and House Defaults shared across all your teams.',
+    },
+    {
+      term: 'Project Override',
+      meaning: 'Partial specialist tweak for one project (add or replace one section only) — shared across linked Git worktrees.',
     },
     {
       term: 'Project Memory',
@@ -319,6 +328,13 @@ export function runDoctorCheck({ cwd = process.cwd(), env = process.env } = {}) 
     );
   }
 
+  const expertAudit = auditExpertsAndOverrides(cwd, env);
+  const formationAudit = auditFormations(cwd, env);
+  const playbook = loadHousePlaybook(env);
+  const catalogIssues = [...expertAudit.issues, ...formationAudit.issues];
+  const catalogWarnings = [...playbook.warnings, ...expertAudit.warnings, ...formationAudit.warnings];
+  issues.push(...catalogIssues);
+
   return {
     ready: issues.length === 0,
     minPiCommsVersion: MIN_PI_COMMS_VERSION,
@@ -340,7 +356,16 @@ export function runDoctorCheck({ cwd = process.cwd(), env = process.env } = {}) 
       commsPluginCompatible: agyCommsOk,
       squadsPluginInstalled: agySquadsInstalled,
     },
+    catalogHealth: {
+      ok: catalogIssues.length === 0,
+      playbookExists: playbook.exists,
+      mustRuleCount: playbook.mustRules.length,
+      defaultRuleCount: playbook.houseDefaults.length,
+      issues: catalogIssues,
+      warnings: catalogWarnings,
+    },
     issues,
+    warnings: catalogWarnings,
     starterPrompt: STARTER_PROMPT,
   };
 }
