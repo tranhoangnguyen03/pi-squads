@@ -525,6 +525,11 @@ export function bindSeats({ cwd = process.cwd(), squadName, bindings, env = proc
           if (!seat) {
             throw new Error(`Role "${role}" not found in squad "${squadName}".`);
           }
+          if (seat.state === 'retiring') {
+            throw new Error(
+              `Seat "${role}" is currently retiring (awaiting stop of ${seat.peerId}). Record "receipts ${squadName} --op retire ${role}=closed" before rebinding.`
+            );
+          }
           const duplicateInSquad = squad.seats.find(
             (s) => s.role !== role && s.state !== 'retired' && s.state !== 'closed' && s.peerId === peerId
           );
@@ -1143,6 +1148,15 @@ export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, 
           if (r.error) seat.lastReceiptError = String(r.error);
         }
       } else if (operation === 'retire') {
+        if (seat.state !== 'retiring') {
+          if (seat.state === 'retired') {
+            updated.push({ role: seat.role, state: seat.state, windowDisposition: seat.windowDisposition, skipped: true });
+            continue;
+          }
+          throw new Error(
+            `Seat "${seat.role}" is currently "${seat.state}", not retiring. Run "retire ${squadName} --role ${seat.role}" first (prevents stale retire receipts from closing a live replacement).`
+          );
+        }
         if (outcome === 'closed' || outcome === 'already_closed') {
           seat.state = 'retired';
           seat.windowDisposition = outcome;
@@ -1412,10 +1426,16 @@ export function planFinish({
       retryMode: true,
       squad,
       existingCloseout: squad.closeout,
+      memorySynced: Boolean(squad.closeout.memorySynced),
       remainingStops,
-      warnings: remainingStops.length
-        ? [`Closeout ${squad.closeout.closeoutId} is incomplete: ${remainingStops.length} window(s) still need verified closure.`]
-        : [],
+      warnings: [
+        ...(!squad.closeout.memorySynced
+          ? [`Closeout ${squad.closeout.closeoutId} has unsynced project memory entries — retry finish or finish-confirm to sync.`]
+          : []),
+        ...(remainingStops.length
+          ? [`Closeout ${squad.closeout.closeoutId} is incomplete: ${remainingStops.length} window(s) still need verified closure.`]
+          : []),
+      ],
     };
   }
 
@@ -1543,14 +1563,25 @@ export function beginFinish({
   return withSquadLock(squadDir, () => {
     const { squad, manifestPath } = loadSquadFile(cwd, squadName);
     if (squad.status === 'finished' || squad.closeout?.closureState === 'complete') {
+      let looseEndResult = { recorded: [], updated: [], skippedClosed: [] };
+      let lessonResult = { recorded: [], skippedExisting: [] };
+      if (squad.closeout && !squad.closeout.memorySynced) {
+        const synced = syncCloseoutMemory(squad, env);
+        looseEndResult = synced.looseEndResult;
+        lessonResult = synced.lessonResult;
+        fs.mkdirSync(squad.artifactsDir, { recursive: true });
+        fs.writeFileSync(squad.closeout.filePath, renderCloseoutMarkdown(squad.closeout), 'utf8');
+        squad.updatedAt = new Date().toISOString();
+        writeJsonAtomic(manifestPath, squad);
+      }
       return {
         squad,
         closeout: squad.closeout,
         alreadyFinished: true,
         seatsToStop: [],
         unresolvedDispositions: [],
-        looseEndResult: { recorded: [], updated: [], skippedClosed: [] },
-        lessonResult: { recorded: [], skippedExisting: [] },
+        looseEndResult,
+        lessonResult,
       };
     }
 
@@ -1829,7 +1860,19 @@ export function recordFinishReceipts({ cwd = process.cwd(), squadName, receipts 
     if (!squad.closeout) {
       throw new Error(`Squad "${squadName}" has no active closeout. Run "finish" first.`);
     }
+    const now = new Date().toISOString();
+    let recoveredMemory = false;
+    if (!squad.closeout.memorySynced) {
+      syncCloseoutMemory(squad, env);
+      recoveredMemory = true;
+    }
     if (squad.status === 'finished' || squad.closeout.closureState === 'complete') {
+      if (recoveredMemory) {
+        fs.mkdirSync(squad.artifactsDir, { recursive: true });
+        fs.writeFileSync(squad.closeout.filePath, renderCloseoutMarkdown(squad.closeout), 'utf8');
+        squad.updatedAt = now;
+        writeJsonAtomic(manifestPath, squad);
+      }
       return {
         squad,
         closeout: squad.closeout,
@@ -1838,7 +1881,6 @@ export function recordFinishReceipts({ cwd = process.cwd(), squadName, receipts 
         remainingStops: [],
       };
     }
-    const now = new Date().toISOString();
 
     for (const r of receipts) {
       const disp = (squad.closeout.seatDispositions || []).find(

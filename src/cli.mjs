@@ -721,12 +721,16 @@ export async function runCli(argv, io = DEFAULT_IO) {
     if (cmd === 'receipts') {
       const [squadName, ...pairArgs] = rest;
       if (!squadName || !flags.op || pairArgs.length === 0) {
-        throw new Error('Usage: pi-squads receipts <squad> --op <park|regroup|retire> (<role>=<outcome> ...)');
+        throw new Error('Usage: pi-squads receipts <squad> --op <park|regroup|retire> (<role[@uuid]>=<outcome> ...)');
       }
       const receipts = pairArgs.map((pair) => {
         const kv = splitKeyValue(pair);
         if (!kv || !kv[0] || !kv[1]) {
-          throw new Error(`Invalid receipt "${pair}". Expected "<role>=<outcome>".`);
+          throw new Error(`Invalid receipt "${pair}". Expected "<role[@uuid]>=<outcome>".`);
+        }
+        const atIdx = kv[0].indexOf('@');
+        if (atIdx !== -1) {
+          return { role: kv[0].slice(0, atIdx).trim(), peerId: kv[0].slice(atIdx + 1).trim(), outcome: kv[1] };
         }
         return { role: kv[0], outcome: kv[1] };
       });

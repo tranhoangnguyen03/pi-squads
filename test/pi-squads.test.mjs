@@ -1862,28 +1862,48 @@ console.log(JSON.stringify({
     assert.equal(fin.closeout.looseEndIds[0], 'LE-001');
     assert.equal(fin.closeout.lessonIds.length, 1);
 
-    // 6. Simulate crash before memorySynced flipped true (with lesson already recorded in memory.json) -> retry replays without losing lessonIds!
+    // 6. Simulate crash before memorySynced flipped true -> BOTH finish-confirm AND finish recover memory before archiving!
     const manifestPath = path.join(fin.squad.squadDir, 'squad.json');
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     manifest.closeout.memorySynced = false;
+    manifest.closeout.pendingLooseEnds.push({ text: 'Recovered during finish-confirm', area: 'general' });
     manifest.closeout.approvedLessons = [];
     manifest.closeout.lessonIds = [];
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
 
-    const replay = JSON.parse((await execCli(['finish', 'c1', `--cwd=${ws}`, '--json'], home)).stdout);
-    assert.equal(replay.resumedRetry, true);
-    assert.equal(replay.closeout.memorySynced, true);
-    assert.equal(replay.closeout.lessonIds.length, 1, 'crash replay must preserve existing lesson IDs');
-    assert.equal(replay.closeout.summary, 'Wrapped up', 'bare retry must preserve journaled summary');
+    // Preview surfaces unsynced memory warning
+    const retryPrev = JSON.parse((await execCli(['finish', 'c1', '--preview', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.equal(retryPrev.memorySynced, false);
+    assert.ok(retryPrev.warnings.some((w) => /unsynced project memory/i.test(w)));
 
-    // Confirm missing seat explicitly -> finishes cleanly; memory still has ONLY LE-001 (reworded, zero duplicate)
+    // Confirm missing seat directly via finish-confirm -> recovers unsynced memory BEFORE completing archive!
     const done = JSON.parse((await execCli(['finish-confirm', 'c1', 'backend=already_closed', `--cwd=${ws}`, '--json'], home)).stdout);
     assert.equal(done.complete, true);
     assert.equal(done.squad.status, 'finished');
+    assert.equal(done.closeout.memorySynced, true);
+    assert.equal(done.closeout.lessonIds.length, 1, 'finish-confirm recovery must preserve existing lesson IDs');
     const mem = JSON.parse((await execCli(['memory', 'show', `--cwd=${ws}`, '--json'], home)).stdout);
-    assert.equal(mem.totalOpenLooseEnds, 1);
-    assert.equal(mem.looseEnds[0].id, 'LE-001');
-    assert.equal(mem.looseEnds[0].text, 'Reworded follow-up at finish');
+    assert.equal(mem.totalOpenLooseEnds, 2);
+    assert.equal(mem.looseEnds.find((l) => l.id === 'LE-001').text, 'Reworded follow-up at finish');
+    assert.ok(mem.looseEnds.some((l) => l.text === 'Recovered during finish-confirm'));
+
+    // 7. Retiring seat cannot be rebound before stop receipt; stale retire receipt cannot retire a live replacement
+    const uRetA = 'b1111111-1111-4111-8111-111111111111';
+    const uRetB = 'b2222222-2222-4222-8222-222222222222';
+    await execCli(['prepare', 'c2', 'backend:backend-engineer', `--cwd=${ws}`, '--json'], home);
+    await execCli(['bind', 'c2', `backend=${uRetA}`, `--cwd=${ws}`, '--json'], home);
+    await execCli(['retire', 'c2', '--role=backend', '--no-live', `--cwd=${ws}`, '--json'], home);
+    const blockedRebind = await execCli(['bind', 'c2', `backend=${uRetB}`, `--cwd=${ws}`, '--json'], home);
+    assert.equal(blockedRebind.code, 1, 'cannot overwrite retiring seat binding before stop receipt');
+    assert.match(blockedRebind.stdout, /currently retiring/i);
+    const badUuidReceipt = await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetB}=closed`, `--cwd=${ws}`, '--json'], home);
+    assert.equal(badUuidReceipt.code, 1, 'mismatched UUID receipt must fail');
+    const goodUuidReceipt = await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetA}=closed`, `--cwd=${ws}`, '--json'], home);
+    assert.equal(goodUuidReceipt.code, 0);
+    await execCli(['bind', 'c2', `backend=${uRetB}`, `--cwd=${ws}`, '--json'], home);
+    const staleRetireReceipt = await execCli(['receipts', 'c2', '--op=retire', 'backend=closed', `--cwd=${ws}`, '--json'], home);
+    assert.equal(staleRetireReceipt.code, 1, 'stale retire receipt must never retire live replacement seat');
+    assert.match(staleRetireReceipt.stdout, /not retiring/i);
   } finally {
     if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
     else process.env.PI_COMMS_BIN = prevCommsBin;
