@@ -182,7 +182,7 @@ test('full lifecycle, batch bind, interrupted-stop retry, status consistency, an
     const ret1 = JSON.parse((await execCli(['retire', 'checkout', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(ret1.stopTarget.peerId, peer1);
     assert.equal(ret1.seat.state, 'retiring');
-    await execCli(['receipts', 'checkout', '--op=retire', `backend@${peer1}=closed`, `--cwd=${wsA}`, '--json'], home);
+    await execCli(['receipts', 'checkout', '--op=retire', `backend@${peer1}#${ret1.stopTarget.retireOpId}=closed`, `--cwd=${wsA}`, '--json'], home);
 
     const ret2 = JSON.parse((await execCli(['retire', 'checkout', '--role=product-designer', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(ret2.seat.state, 'retiring');
@@ -190,7 +190,7 @@ test('full lifecycle, batch bind, interrupted-stop retry, status consistency, an
     const ret2Retry = JSON.parse((await execCli(['retire', 'checkout', '--role=product-designer', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(ret2Retry.alreadyRetired, true);
     assert.equal(ret2Retry.stopTarget.peerId, peer2);
-    const ret2Done = JSON.parse((await execCli(['receipts', 'checkout', '--op=retire', `product-designer@${peer2}=closed`, `--cwd=${wsA}`, '--json'], home)).stdout);
+    const ret2Done = JSON.parse((await execCli(['receipts', 'checkout', '--op=retire', `product-designer@${peer2}#${ret2.stopTarget.retireOpId}=closed`, `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(ret2Done.squad.status, 'preparing'); // only pending seat "ops" remains!
 
     // Retire last pending seat (unbound -> retires immediately) -> squad becomes "retired"; adding a new seat flips it back to "preparing"
@@ -322,10 +322,10 @@ test('Round 2 regressions: re-prepare preserves data, retired UUID reuse never s
 
     // 3. Retired UUID cannot be stolen while retiring; once receipts --op retire confirms closed, reuse never stops active seat B
     assert.equal((await execCli(['bind', 'keep', `backend=${u1}`, `--cwd=${wsA}`, '--json'], home)).code, 0);
-    assert.equal((await execCli(['retire', 'keep', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).code, 0);
+    const keepRet = JSON.parse((await execCli(['retire', 'keep', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     const stealWhileRetiring = await execCli(['bind', 'keep', `devops=${u1}`, `--cwd=${wsA}`, '--json'], home);
     assert.equal(stealWhileRetiring.code, 1, 'UUID must stay reserved while seat is retiring');
-    assert.equal((await execCli(['receipts', 'keep', '--op=retire', `backend@${u1}=closed`, `--cwd=${wsA}`, '--json'], home)).code, 0);
+    assert.equal((await execCli(['receipts', 'keep', '--op=retire', `backend@${u1}#${keepRet.stopTarget.retireOpId}=closed`, `--cwd=${wsA}`, '--json'], home)).code, 0);
     assert.equal((await execCli(['bind', 'keep', `devops=${u1}`, `--cwd=${wsA}`, '--json'], home)).code, 0);
     const retryRetireA = JSON.parse((await execCli(['retire', 'keep', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(retryRetireA.alreadyRetired, true);
@@ -354,10 +354,10 @@ test('Round 2 regressions: re-prepare preserves data, retired UUID reuse never s
     await execCli(['prepare', 'squad-a', 'backend-engineer', `--cwd=${wsA}`, '--json'], home);
     await execCli(['prepare', 'squad-b', 'backend-engineer', `--cwd=${wsA}`, '--json'], home);
     await execCli(['bind', 'squad-a', `backend=${uCross}`, `--cwd=${wsA}`, '--json'], home);
-    await execCli(['retire', 'squad-a', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home);
+    const sqARet = JSON.parse((await execCli(['retire', 'squad-a', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     const crossSteal = await execCli(['bind', 'squad-b', `backend=${uCross}`, `--cwd=${wsA}`, '--json'], home);
     assert.equal(crossSteal.code, 1, 'Squad B must not claim Squad A UUID before retire stop receipt');
-    await execCli(['receipts', 'squad-a', '--op=retire', `backend@${uCross}=closed`, `--cwd=${wsA}`, '--json'], home);
+    await execCli(['receipts', 'squad-a', '--op=retire', `backend@${uCross}#${sqARet.stopTarget.retireOpId}=closed`, `--cwd=${wsA}`, '--json'], home);
     await execCli(['bind', 'squad-b', `backend=${uCross}`, `--cwd=${wsA}`, '--json'], home);
     const crossRetry = JSON.parse((await execCli(['retire', 'squad-a', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(crossRetry.alreadyRetired, true);
@@ -1892,20 +1892,31 @@ console.log(JSON.stringify({
     const uRetB = 'b2222222-2222-4222-8222-222222222222';
     await execCli(['prepare', 'c2', 'backend:backend-engineer', `--cwd=${ws}`, '--json'], home);
     await execCli(['bind', 'c2', `backend=${uRetA}`, `--cwd=${ws}`, '--json'], home);
-    await execCli(['retire', 'c2', '--role=backend', '--no-live', `--cwd=${ws}`, '--json'], home);
+    const c2Ret1 = JSON.parse((await execCli(['retire', 'c2', '--role=backend', '--no-live', `--cwd=${ws}`, '--json'], home)).stdout);
+    const op1 = c2Ret1.stopTarget.retireOpId;
+    assert.ok(op1);
     const blockedRebind = await execCli(['bind', 'c2', `backend=${uRetB}`, `--cwd=${ws}`, '--json'], home);
     assert.equal(blockedRebind.code, 1, 'cannot overwrite retiring seat binding before stop receipt');
     assert.match(blockedRebind.stdout, /currently retiring/i);
     const blockedRegroupOnRetiring = await execCli(['receipts', 'c2', '--op=regroup', `backend@${uRetA}=online`, `--cwd=${ws}`, '--json'], home);
     assert.equal(blockedRegroupOnRetiring.code, 1, 'regroup receipt must not flip a retiring seat back to active');
+    const emptyRoleReceipt = await execCli(['receipts', 'c2', '--op=retire', `@${uRetA}#${op1}=closed`, `--cwd=${ws}`, '--json'], home);
+    assert.equal(emptyRoleReceipt.code, 1, 'empty role before @ must be rejected');
     const unpinnedRetire = await execCli(['receipts', 'c2', '--op=retire', 'backend=closed', `--cwd=${ws}`, '--json'], home);
     assert.equal(unpinnedRetire.code, 1, 'retire receipt must pin exact peer UUID');
-    const badUuidReceipt = await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetB}=closed`, `--cwd=${ws}`, '--json'], home);
+    const badUuidReceipt = await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetB}#${op1}=closed`, `--cwd=${ws}`, '--json'], home);
     assert.equal(badUuidReceipt.code, 1, 'mismatched UUID receipt must fail');
-    const goodUuidReceipt = await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetA}=closed`, `--cwd=${ws}`, '--json'], home);
+    const goodUuidReceipt = await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetA}#${op1}=closed`, `--cwd=${ws}`, '--json'], home);
     assert.equal(goodUuidReceipt.code, 0);
+    // Rebind SAME session uRetA, start second retire (op2), and prove replaying op1 fails!
+    await execCli(['bind', 'c2', `backend=${uRetA}`, `--cwd=${ws}`, '--json'], home);
+    const c2Ret2 = JSON.parse((await execCli(['retire', 'c2', '--role=backend', '--no-live', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.notEqual(c2Ret2.stopTarget.retireOpId, op1);
+    const staleOpReplay = await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetA}#${op1}=closed`, `--cwd=${ws}`, '--json'], home);
+    assert.equal(staleOpReplay.code, 1, 'replaying previous retire op token must never close a newer retirement');
+    assert.equal((await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetA}#${c2Ret2.stopTarget.retireOpId}=closed`, `--cwd=${ws}`, '--json'], home)).code, 0);
     await execCli(['bind', 'c2', `backend=${uRetB}`, `--cwd=${ws}`, '--json'], home);
-    const staleRetireReceipt = await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetA}=closed`, `--cwd=${ws}`, '--json'], home);
+    const staleRetireReceipt = await execCli(['receipts', 'c2', '--op=retire', `backend@${uRetA}#${op1}=closed`, `--cwd=${ws}`, '--json'], home);
     assert.equal(staleRetireReceipt.code, 1, 'stale retire receipt must never retire live replacement seat');
   } finally {
     if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;

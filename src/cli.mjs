@@ -721,18 +721,33 @@ export async function runCli(argv, io = DEFAULT_IO) {
     if (cmd === 'receipts') {
       const [squadName, ...pairArgs] = rest;
       if (!squadName || !flags.op || pairArgs.length === 0) {
-        throw new Error('Usage: pi-squads receipts <squad> --op <park|regroup|retire> (<role[@uuid]>=<outcome> ...)');
+        throw new Error('Usage: pi-squads receipts <squad> --op <park|regroup|retire> (<role[@uuid[#opId]]>=<outcome> ...)');
       }
       const receipts = pairArgs.map((pair) => {
         const kv = splitKeyValue(pair);
         if (!kv || !kv[0] || !kv[1]) {
-          throw new Error(`Invalid receipt "${pair}". Expected "<role[@uuid]>=<outcome>".`);
+          throw new Error(`Invalid receipt "${pair}". Expected "<role[@uuid[#opId]]>=<outcome>".`);
         }
-        const atIdx = kv[0].indexOf('@');
+        const lhs = kv[0];
+        const atIdx = lhs.indexOf('@');
         if (atIdx !== -1) {
-          return { role: kv[0].slice(0, atIdx).trim(), peerId: kv[0].slice(atIdx + 1).trim(), outcome: kv[1] };
+          const role = lhs.slice(0, atIdx).trim();
+          const restId = lhs.slice(atIdx + 1).trim();
+          if (!role || !restId) {
+            throw new Error(`Invalid receipt "${pair}". Both role and UUID are required in "<role>@<uuid>[#<opId>]=<outcome>".`);
+          }
+          const hashIdx = restId.indexOf('#');
+          if (hashIdx !== -1) {
+            const peerId = restId.slice(0, hashIdx).trim();
+            const opId = restId.slice(hashIdx + 1).trim();
+            if (!peerId || !opId) {
+              throw new Error(`Invalid receipt "${pair}". Expected "<role>@<uuid>#<opId>=<outcome>".`);
+            }
+            return { role, peerId, opId, outcome: kv[1] };
+          }
+          return { role, peerId: restId, outcome: kv[1] };
         }
-        return { role: kv[0], outcome: kv[1] };
+        return { role: lhs, outcome: kv[1] };
       });
       const result = recordSeatReceipts({ cwd, squadName, operation: flags.op, receipts });
       const lines = [
@@ -933,9 +948,9 @@ export async function runCli(argv, io = DEFAULT_IO) {
         jsonMode,
         result,
         result.alreadyRetired
-          ? `Seat "${result.seat.role}" is already ${result.seat.state}.${result.stopTarget ? ` (Stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}@${result.stopTarget.peerId}=closed".)` : ''}`
+          ? `Seat "${result.seat.role}" is already ${result.seat.state}.${result.stopTarget ? ` (Stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}@${result.stopTarget.peerId}${result.stopTarget.retireOpId ? `#${result.stopTarget.retireOpId}` : ''}=closed".)` : ''}`
           : result.pendingStop
-            ? `Retiring seat "${result.seat.role}" (${result.seat.peerName}) — stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}@${result.stopTarget.peerId}=closed"`
+            ? `Retiring seat "${result.seat.role}" (${result.seat.peerName}) — stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}@${result.stopTarget.peerId}${result.stopTarget.retireOpId ? `#${result.stopTarget.retireOpId}` : ''}=closed"`
             : `Retired seat "${result.seat.role}" (${result.seat.peerName})`
       );
       return 0;

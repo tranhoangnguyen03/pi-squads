@@ -684,10 +684,10 @@ export function reconcileSquadStatus({ squad, windowsInfo = null, callerId = nul
     }
 
     // pi-comms v0.6.1 emits status:"offline" + managed:true when a managed terminal is still running but disconnected.
-    if (live.status === 'disconnected' || (live.status === 'offline' && live.managed === true)) {
+    if (live.status === 'disconnected' || (live.status === 'offline' && Boolean(live.managed))) {
       return { ...seat, liveState: 'disconnected', livePeer: live, ownerMismatch: false, busy: false, activityKnown: false };
     }
-    if (live.status === 'offline') {
+    if (live.status === 'offline' && !live.managed) {
       return { ...seat, liveState: 'saved_offline', livePeer: live, ownerMismatch: false, busy: false, activityKnown: false };
     }
     return { ...seat, liveState: 'unknown', livePeer: live, ownerMismatch: false, busy: false, activityKnown: false };
@@ -1183,13 +1183,20 @@ export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, 
         }
         if (seat.peerId && !cleanPeerId) {
           throw new Error(
-            `Retire receipt for bound seat "${seat.role}" must pin its exact peer UUID ("${seat.role}@${seat.peerId}=closed") so stale receipts can never retire a replacement.`
+            `Retire receipt for bound seat "${seat.role}" must pin its exact peer UUID and operation token ("${seat.role}@${seat.peerId}${seat.retireOpId ? `#${seat.retireOpId}` : ''}=closed").`
+          );
+        }
+        const cleanOpId = r.opId ? String(r.opId).trim() : null;
+        if (seat.retireOpId && cleanOpId !== seat.retireOpId) {
+          throw new Error(
+            `Retire receipt operation token "${cleanOpId || '(missing)'}" does not match current retirement operation "${seat.retireOpId}" for seat "${seat.role}".`
           );
         }
         if (outcome === 'closed' || outcome === 'already_closed') {
           seat.state = 'retired';
           seat.windowDisposition = outcome;
           seat.retiredAt = seat.retiredAt || now;
+          delete seat.retireOpId;
           delete seat.lastReceiptError;
         } else {
           seat.state = 'retiring';
@@ -2155,26 +2162,41 @@ export function retireSeat({
     const live = reconciled?.seats.find((s) => s.role === role) || null;
     const alreadyClosedLive = live?.liveState === 'saved_offline';
     const needsStop = Boolean(seat.peerId && !reusedByLiveSeat && !closed && !alreadyClosedLive);
-    const stopTarget = needsStop
-      ? { role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime }
-      : null;
 
     if (seat.state === 'retired') {
       return { squad, seat, stopTarget: null, alreadyRetired: true };
     }
     if (seat.state === 'retiring' && needsStop) {
+      const stopTarget = {
+        role: seat.role,
+        peerName: seat.peerName,
+        peerId: seat.peerId,
+        runtime: seat.runtime,
+        retireOpId: seat.retireOpId || null,
+      };
       return { squad, seat, stopTarget, alreadyRetired: true, pendingStop: true };
     }
 
     const now = new Date().toISOString();
+    let stopTarget = null;
     if (needsStop) {
+      const retireOpId = crypto.randomUUID().slice(0, 8);
       seat.state = 'retiring';
       seat.windowDisposition = 'pending_stop';
+      seat.retireOpId = retireOpId;
       seat.retiringAt = now;
+      stopTarget = {
+        role: seat.role,
+        peerName: seat.peerName,
+        peerId: seat.peerId,
+        runtime: seat.runtime,
+        retireOpId,
+      };
     } else {
       seat.state = 'retired';
       seat.windowDisposition = alreadyClosedLive ? 'already_closed' : closed ? 'closed' : 'retired';
       seat.retiredAt = now;
+      delete seat.retireOpId;
     }
     if (reason) seat.retiredReason = reason;
 
