@@ -747,6 +747,9 @@ export async function runCli(argv, io = DEFAULT_IO) {
           }
           return { role, peerId: restId, outcome: kv[1] };
         }
+        if (flags.op === 'retire') {
+          throw new Error(`Invalid retire receipt "${pair}". Bound retire receipts require "<role>@<uuid>#<opId>=<outcome>".`);
+        }
         return { role: lhs, outcome: kv[1] };
       });
       const result = recordSeatReceipts({ cwd, squadName, operation: flags.op, receipts });

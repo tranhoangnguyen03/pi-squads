@@ -1172,6 +1172,12 @@ export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, 
           if (r.error) seat.lastReceiptError = String(r.error);
         }
       } else if (operation === 'retire') {
+        const cleanOpId = r.opId ? String(r.opId).trim() : null;
+        if (seat.peerId && (!cleanPeerId || !cleanOpId)) {
+          throw new Error(
+            `Retire receipt for bound seat "${seat.role}" must pin its exact peer UUID and operation token ("${seat.role}@${seat.peerId}${seat.retireOpId ? `#${seat.retireOpId}` : '#<opId>'}=closed").`
+          );
+        }
         if (seat.state !== 'retiring') {
           if (seat.state === 'retired') {
             updated.push({ role: seat.role, state: seat.state, windowDisposition: seat.windowDisposition, skipped: true });
@@ -1181,12 +1187,6 @@ export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, 
             `Seat "${seat.role}" is currently "${seat.state}", not retiring. Run "retire ${squadName} --role ${seat.role}" first (prevents stale retire receipts from closing a live replacement).`
           );
         }
-        if (seat.peerId && !cleanPeerId) {
-          throw new Error(
-            `Retire receipt for bound seat "${seat.role}" must pin its exact peer UUID and operation token ("${seat.role}@${seat.peerId}${seat.retireOpId ? `#${seat.retireOpId}` : ''}=closed").`
-          );
-        }
-        const cleanOpId = r.opId ? String(r.opId).trim() : null;
         if (seat.retireOpId && cleanOpId !== seat.retireOpId) {
           throw new Error(
             `Retire receipt operation token "${cleanOpId || '(missing)'}" does not match current retirement operation "${seat.retireOpId}" for seat "${seat.role}".`
