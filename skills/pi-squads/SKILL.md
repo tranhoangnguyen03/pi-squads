@@ -62,29 +62,30 @@ Always pass `--cwd "<target-workspace>"` if your shell's working directory diffe
 2. Lead with work progress and exceptions first (*"All 3 open, yours"* when healthy). If a seat is owned by another Main, offer confirmed **Take over**.
 
 ### 4. Checkpoint (long-running teams & bias-free replacement/reviewer briefs)
-1. Save progress, exact checkout/commit evidence, deliberate loose ends, and any opt-in approved lessons **without closing any windows**:
+1. Save progress, exact checkout/commit evidence, deliberate loose ends, and any opt-in approved lessons **without closing any windows** (to update an existing loose end without duplicating it, prefix with its ID: `--loose-end "LE-001: updated text"`):
    ```sh
-   pi-squads checkpoint <squad> --summary "<summary>" [--done "<item>"]... [--in-progress "<item>"]... [--question "<item>"]... [--loose-end "<text>"]... [--lesson "<text>"]... --cwd "<workspace>" --json
+   pi-squads checkpoint <squad> --summary "<summary>" [--done "<item>"]... [--in-progress "<item>"]... [--question "<item>"]... [--loose-end "<LE-ID: text | text>"]... [--lesson "<text>"]... --cwd "<workspace>" --json
    ```
 2. Always end with **Continue** — never show a close-windows menu on a Checkpoint. Use the returned `replacementBriefText` anytime you brief a replacement seat or fresh independent reviewer.
 
 ### 5. Finish (work-aware closeout & harvest)
-1. Preview first (read-only): run `pi-squads finish <squad> --preview --caller-id <your-session-id> --cwd "<workspace>" --json` and check any currently **open** seats for a quick final delta or *"no change"* (never wake closed seats).
-2. Show **one short wrap-up summary, one call** (**Finish / Wait / Pause instead / Cancel**), flagging any busy or unconfirmed open seats plainly so live work is never silently lost.
-3. On **Finish**, seal the closeout and sync deliberate loose ends (and opt-in approved lessons) into Per-Project Memory **first**:
+1. Check any currently **open** seats for a quick final delta or *"no change"* (never wake closed seats), then preview (read-only): `pi-squads finish <squad> --preview --caller-id <your-session-id> [--confirmed <role1,role2>] --cwd "<workspace>" --json`.
+2. Show **one short wrap-up summary, one call** (**Finish / Wait / Pause instead / Cancel**), flagging any busy, unconfirmed, foreign, or missing seats plainly so live work is never silently lost.
+3. On **Finish**, seal the closeout and sync deliberate loose ends (prefix existing Checkpoint loose ends with `LE-001: ...` so they update in place!) and opt-in approved lessons into Per-Project Memory **first**:
    ```sh
-   pi-squads finish <squad> --outcome <met|partial|unverified> --summary "<summary>" [--change "<item>"]... [--loose-end "<text>"]... [--lesson "<text>"]... [--uncertainty "<text>"] --caller-id <your-session-id> --cwd "<workspace>" --json
+   pi-squads finish <squad> --outcome <met|partial|unverified> --summary "<summary>" [--change "<item>"]... [--loose-end "<LE-ID: text | text>"]... [--lesson "<text>"]... [--uncertainty "<text>"] --caller-id <your-session-id> --cwd "<workspace>" --json
    ```
 4. Stop each seat in `seatsToStop` **individually by exact UUID** via `comms_windows({ action: "stop", target: "<peerId>" })` (never use lineage-wide `stop all` for squad Finish!).
-5. Confirm verified stop receipts:
+5. Confirm verified stop receipts (or `accepted_open` if the Captain explicitly accepts leaving a foreign/unverified window open):
    ```sh
    pi-squads finish-confirm <squad> <role1>=closed <role2>=closed --cwd "<workspace>" --json
    ```
-   - If any stop fails, record `<role>=failed` — squad stays truthfully `closeout_incomplete`. Retrying `finish` + `finish-confirm` closes ONLY the remaining window(s) without duplicating the wrap-up or loose ends.
+   - If any stop fails or a foreign window needs takeover, squad stays truthfully `closeout_incomplete` (roster frozen). Retrying `finish` + `finish-confirm` reconciles live windows and closes ONLY the remaining window(s) without duplicating the wrap-up or loose ends.
 
-### 6. Optional Park & Regroup (close/reopen windows together)
-- **Park (optional):** `pi-squads park <squad> --note "<summary>" --plan --cwd "<workspace>" --json` → stop each seat in `seatsToStop` by exact `peerId` → `pi-squads receipts <squad> --op park <role>=closed ... --cwd "<workspace>" --json`.
-- **Regroup (optional):** `pi-squads regroup <squad> [--focus "<today's focus>"] --plan --cwd "<workspace>" --json` → wake each seat in `seatsToWake` by exact `peerId` → `pi-squads receipts <squad> --op regroup <role>=woken ... --cwd "<workspace>" --json` → send each woken seat its `reminderText`.
+### 6. Optional Park, Regroup & Retire (receipt-verified)
+- **Park (optional):** `pi-squads park <squad> --note "<summary>" --cwd "<workspace>" --json` → stop each seat in `seatsToStop` by exact `peerId` → `pi-squads receipts <squad> --op park <role>=closed ... --cwd "<workspace>" --json`.
+- **Regroup (optional):** `pi-squads regroup <squad> [--focus "<today's focus>"] --cwd "<workspace>" --json` → wake each seat in `seatsToWake` by exact `peerId` → `pi-squads receipts <squad> --op regroup <role>=woken ... --cwd "<workspace>" --json` → send each woken seat its `reminderText`.
+- **Retire one seat:** `pi-squads retire <squad> --role <role> --cwd "<workspace>" --json` → stop `stopTarget.peerId` if returned → `pi-squads receipts <squad> --op retire <role>=closed --cwd "<workspace>" --json` (releases its UUID claim only after verified stop).
   - If `wake` fails (e.g. `TRANSCRIPT_NOT_FOUND`) and the user approves replacing the seat, spawn fresh (`fresh: true`), `bind`, and brief via `latestCheckpoint` or `kickoffText`.
   - If you are in a **new** Main session and `wake` returns `NOT_IN_LINEAGE`, call `comms_windows({ action: "takeover", targets: [<seat peerIds>] })` first.
 

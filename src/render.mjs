@@ -173,11 +173,28 @@ export function renderRegroupMessage({ squadName, seat, charterPath, focus, late
   return `Squad "${squadName}" is regrouping. Re-read your frozen brief (${frozenBrief}) and the latest charter (${charterPath}) before acting.${cpLine}${focusLine} Reply with a 1-line ack when caught up.`;
 }
 
+function formatGitEvidenceLine(ev) {
+  if (!ev?.isGit) return '_non-Git directory_';
+  const commitLabel = ev.commit || 'unborn';
+  const dirtyLabel =
+    ev.dirty === true
+      ? '*(uncommitted changes present)*'
+      : ev.dirty === false
+        ? '*(clean working tree)*'
+        : '*(working tree status unknown)*';
+  return `\`${ev.branch || 'HEAD'}@${commitLabel}\` ${dirtyLabel}`;
+}
+
+function formatGitEvidenceCompact(ev) {
+  if (!ev?.isGit) return 'non-Git';
+  const commitLabel = ev.commit || 'unborn';
+  const dirtySuffix = ev.dirty === true ? ' (dirty)' : ev.dirty === false ? '' : ' (dirty: unknown)';
+  return `${ev.branch || 'HEAD'}@${commitLabel}${dirtySuffix}`;
+}
+
 export function renderCheckpointMarkdown(cp) {
   const ev = cp.checkoutEvidence || {};
-  const revLine = ev.isGit
-    ? `\`${ev.branch || 'HEAD'}@${ev.commit || 'unknown'}\`${ev.dirty ? ' *(uncommitted changes present)*' : ' *(clean working tree)*'}`
-    : '_non-Git directory_';
+  const revLine = formatGitEvidenceLine(ev);
 
   const listOrNone = (items, fmt = (x) => `- ${x}`) =>
     Array.isArray(items) && items.length > 0 ? items.map(fmt).join('\n') : '- _None recorded._';
@@ -213,7 +230,7 @@ ${listOrNone(cp.looseEnds, (l) => `- **${l.id}** (${l.area || 'general'} · owne
  */
 export function renderReplacementBrief({ squadName, role, expertId, seat, checkpoint, charterPath, logPath, artifactsDir }) {
   const ev = checkpoint.checkoutEvidence || {};
-  const rev = ev.isGit ? `${ev.branch || 'HEAD'}@${ev.commit || 'unknown'}${ev.dirty ? ' (dirty)' : ''}` : 'non-Git';
+  const rev = formatGitEvidenceCompact(ev);
   const frozenBrief = seat?.frozenBriefPath || null;
   const notesPath = seat?.notesPath || seat?.briefPath || null;
   return [
@@ -233,9 +250,7 @@ export function renderReplacementBrief({ squadName, role, expertId, seat, checkp
 
 export function renderCloseoutMarkdown(closeout) {
   const ev = closeout.checkoutEvidence || {};
-  const revLine = ev.isGit
-    ? `\`${ev.branch || 'HEAD'}@${ev.commit || 'unknown'}\`${ev.dirty ? ' *(uncommitted changes present)*' : ' *(clean working tree)*'}`
-    : '_non-Git directory_';
+  const revLine = formatGitEvidenceLine(ev);
 
   const listOrNone = (items, fmt = (x) => `- ${x}`) =>
     Array.isArray(items) && items.length > 0 ? items.map(fmt).join('\n') : '- _None._';

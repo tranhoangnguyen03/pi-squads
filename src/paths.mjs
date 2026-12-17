@@ -224,14 +224,29 @@ export function reconnectProjectMemory({ cwd = process.cwd(), targetProjectKey, 
 export function captureCheckoutEvidence(cwd = process.cwd()) {
   const checkout = canonicalizeWorkspace(cwd);
   const capturedAt = new Date().toISOString();
-  const branch = runGitSync(checkout, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const insideTree = runGitSync(checkout, ['rev-parse', '--is-inside-work-tree']);
+  const isGit = insideTree === 'true';
+  if (!isGit) {
+    return {
+      checkout,
+      checkoutKey: getWorkspaceKey(checkout),
+      isGit: false,
+      branch: null,
+      commit: null,
+      dirty: null,
+      capturedAt,
+    };
+  }
+  const branch =
+    runGitSync(checkout, ['symbolic-ref', '--short', 'HEAD']) ||
+    runGitSync(checkout, ['rev-parse', '--abbrev-ref', 'HEAD']);
   const commit = runGitSync(checkout, ['rev-parse', '--short', 'HEAD']);
-  const porcelain = commit !== null ? runGitSync(checkout, ['status', '--porcelain']) : null;
+  const porcelain = runGitSync(checkout, ['status', '--porcelain']);
   const dirty = porcelain !== null ? porcelain.length > 0 : null;
   return {
     checkout,
     checkoutKey: getWorkspaceKey(checkout),
-    isGit: commit !== null,
+    isGit: true,
     branch: branch || null,
     commit: commit || null,
     dirty,

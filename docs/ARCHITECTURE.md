@@ -242,12 +242,11 @@ Delivered as a thin **state/brief CLI** (`pi-squads`) plus matching **skill pack
 2. **`status <squad>`**
    - Reads `squad.json` and reconciles each seat's exact `peerId` against `comms_peers` / `list` (never trusting `squad.json` alone as runtime truth).
 
-3. **`park <squad>`**
-   - Boss calls `pi-comms` `stop` by exact `peerId` for each active seat, optionally updates `CHARTER.md` with current decisions/open items, and sets `status: "parked"`.
+3. **`park <squad>` → `receipts <squad> --op park ...`**
+   - Plans which bound seats need stopping (reconciling live windows and excluding seats shared with other non-retired squads), stops each seat by exact `peerId`, and commits `parked` strictly from verified receipts.
 
-4. **`regroup <squad>`**
-   - Boss calls `pi-comms` `wake` by exact `peerId` for each seat (preserving transcripts and remembered pair approvals).
-   - Verifies the live peer ID matches the saved seat binding; sends a 1-line charter/brief re-read pointer with the current focus.
+4. **`regroup <squad>` → `receipts <squad> --op regroup ...`**
+   - Plans which seats need waking (including any seat manually closed since last session), wakes by exact `peerId`, confirms via `receipts`, and sends each woken seat a 1-line charter/brief re-read pointer with the current focus.
 
 5. **`swap <squad> <role> [<new-expert>]` (and `add <squad> <role> <expert>`)**
    - Parks/retires the old seat (`state: "retired"`), spawns a fresh peer (`fresh: true` or new role name), updates `squad.json`, and points the new peer at `members/<role>.md` + `CHARTER.md`. The squad retains its memory even when a single session is replaced.

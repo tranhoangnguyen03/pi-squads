@@ -183,6 +183,10 @@ function parseArgs(argv) {
       flags.plan = true;
       continue;
     }
+    if (rawArg === '--closed') {
+      flags.closed = true;
+      continue;
+    }
     if (rawArg === '--no-live') {
       flags.noLive = true;
       continue;
@@ -577,14 +581,19 @@ export async function runCli(argv, io = DEFAULT_IO) {
       const [squadName] = rest;
       if (!squadName) throw new Error('Usage: pi-squads checkpoint <squad> [--summary <text>] [--done <text>]... [--loose-end <text>]...');
       const parseLooseEndFlag = (raw) => {
-        if (raw.trim().startsWith('{')) {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('{')) {
           try {
-            return JSON.parse(raw);
+            return JSON.parse(trimmed);
           } catch {
             // fall through to plain text
           }
         }
-        return { text: raw, ...(flags.area ? { area: flags.area } : {}) };
+        const idMatch = /^(LE-\d+)\s*:\s*(.+)$/i.exec(trimmed);
+        if (idMatch) {
+          return { id: idMatch[1].toUpperCase(), text: idMatch[2].trim(), ...(flags.area ? { area: flags.area } : {}) };
+        }
+        return { text: trimmed, ...(flags.area ? { area: flags.area } : {}) };
       };
       const result = createCheckpoint({
         cwd,
@@ -634,19 +643,24 @@ export async function runCli(argv, io = DEFAULT_IO) {
       }
 
       const parseItem = (raw) => {
-        if (raw.trim().startsWith('{')) {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('{')) {
           try {
-            return JSON.parse(raw);
+            return JSON.parse(trimmed);
           } catch {
             // fall through
           }
         }
-        return { text: raw, ...(flags.area ? { area: flags.area } : {}) };
+        const idMatch = /^(LE-\d+)\s*:\s*(.+)$/i.exec(trimmed);
+        if (idMatch) {
+          return { id: idMatch[1].toUpperCase(), text: idMatch[2].trim(), ...(flags.area ? { area: flags.area } : {}) };
+        }
+        return { text: trimmed, ...(flags.area ? { area: flags.area } : {}) };
       };
       const result = beginFinish({
         cwd,
         squadName,
-        workOutcome: flags.outcome || 'met',
+        workOutcome: flags.outcome || 'unverified',
         summary: flags.summary || '',
         changes: flags.change || [],
         looseEnds: (flags.looseEnd || []).map(parseItem),
@@ -655,6 +669,9 @@ export async function runCli(argv, io = DEFAULT_IO) {
         windowsInfo,
         callerId: flags.callerId,
       });
+      const unresolvedNonStop = (result.unresolvedDispositions || []).filter(
+        (d) => !(result.seatsToStop || []).some((s) => s.role === d.role)
+      );
       const lines = result.alreadyFinished
         ? [`Squad "${result.squad.name}" is already finished (${result.closeout.closeoutId}).`]
         : [
@@ -665,7 +682,14 @@ export async function runCli(argv, io = DEFAULT_IO) {
                   'Close each window by UUID then run "pi-squads finish-confirm":',
                   ...result.seatsToStop.map((s) => `- stop ${s.peerName} (${s.runtime}, id=${s.peerId})`),
                 ]
-              : ['All windows already closed — squad archived as finished.']),
+              : []),
+            ...(unresolvedNonStop.length
+              ? [
+                  'Still unresolved (not auto-closed):',
+                  ...unresolvedNonStop.map((d) => `- ${d.role} (${d.disposition}): ${d.note || 'requires confirmation'}`),
+                ]
+              : []),
+            ...(result.squad.status === 'finished' ? ['All windows verified resolved — squad archived as finished.'] : []),
           ];
       writeOut(io, jsonMode, result, lines.join('\n'));
       return 0;
@@ -674,20 +698,20 @@ export async function runCli(argv, io = DEFAULT_IO) {
     if (cmd === 'finish-confirm') {
       const [squadName, ...pairArgs] = rest;
       if (!squadName || pairArgs.length === 0) {
-        throw new Error('Usage: pi-squads finish-confirm <squad> (<role>=<closed|already_closed|failed|unknown> ...)');
+        throw new Error('Usage: pi-squads finish-confirm <squad> (<role>=<closed|already_closed|accepted_open|failed|unknown> ...)');
       }
       const receipts = pairArgs.map((pair) => {
         const kv = splitKeyValue(pair);
         if (!kv || !kv[0] || !kv[1]) {
-          throw new Error(`Invalid receipt "${pair}". Expected "<role>=<closed|already_closed|failed|unknown>".`);
+          throw new Error(`Invalid receipt "${pair}". Expected "<role>=<closed|already_closed|accepted_open|failed|unknown>".`);
         }
         return { role: kv[0], outcome: kv[1] };
       });
       const result = recordFinishReceipts({ cwd, squadName, receipts });
       const lines = [
         result.complete
-          ? `Finished squad "${result.squad.name}" (${result.closeout.closeoutId}) — all planned windows verified closed.`
-          : `Closeout incomplete for "${result.squad.name}" — ${result.remainingStops.length} window(s) still need closure:`,
+          ? `Finished squad "${result.squad.name}" (${result.closeout.closeoutId}) — all planned windows verified resolved.`
+          : `Closeout incomplete for "${result.squad.name}" — ${result.remainingStops.length} window(s) still unresolved:`,
         ...result.remainingStops.map((s) => `- remaining: ${s.peerName} (${s.runtime}, id=${s.peerId}, status=${s.disposition})`),
       ];
       writeOut(io, jsonMode, result, lines.join('\n'));
@@ -697,7 +721,7 @@ export async function runCli(argv, io = DEFAULT_IO) {
     if (cmd === 'receipts') {
       const [squadName, ...pairArgs] = rest;
       if (!squadName || !flags.op || pairArgs.length === 0) {
-        throw new Error('Usage: pi-squads receipts <squad> --op <park|regroup> (<role>=<outcome> ...)');
+        throw new Error('Usage: pi-squads receipts <squad> --op <park|regroup|retire> (<role>=<outcome> ...)');
       }
       const receipts = pairArgs.map((pair) => {
         const kv = splitKeyValue(pair);
@@ -813,15 +837,21 @@ export async function runCli(argv, io = DEFAULT_IO) {
 
     if (cmd === 'park') {
       const [squadName] = rest;
-      if (!squadName) throw new Error('Usage: pi-squads park <squad> [--note <text>] [--plan]');
-      const result = parkSquad({ cwd, squadName, note: flags.note || '', planOnly: Boolean(flags.plan) });
-      const header = result.planOnly
-        ? `Park plan for "${result.squad.name}" (${result.seatsToStop.length} window(s) to stop):`
-        : result.squad.status !== 'parked'
-          ? `Squad "${result.squad.name}" has no bound seats to park (status: ${result.squad.status}).`
-          : result.alreadyParked
-            ? `Squad "${result.squad.name}" is already parked (${result.seatsToStop.length} bound seat(s) listed for stop verification).`
-            : `Marked squad "${result.squad.name}" as parked.`;
+      if (!squadName) throw new Error('Usage: pi-squads park <squad> [--note <text>] [--plan] [--no-live]');
+      const windowsInfo = flags.noLive ? null : queryCommsWindows(process.env, { callerId: flags.callerId });
+      const result = parkSquad({
+        cwd,
+        squadName,
+        note: flags.note || '',
+        planOnly: true,
+        windowsInfo,
+        callerId: flags.callerId,
+      });
+      const header = result.alreadyParked
+        ? `Squad "${result.squad.name}" is already parked (0 windows left to stop).`
+        : result.seatsToStop.length > 0
+          ? `Park plan for "${result.squad.name}" (${result.seatsToStop.length} window(s) to stop — confirm with "pi-squads receipts ${result.squad.name} --op park <role>=closed ..."):`
+          : `Squad "${result.squad.name}" has no open windows to stop (status: ${result.squad.status}).`;
       const lines = [
         header,
         ...result.seatsToStop.map((s) => `- stop ${s.peerName} (${s.runtime}, id=${s.peerId})`),
@@ -833,10 +863,18 @@ export async function runCli(argv, io = DEFAULT_IO) {
 
     if (cmd === 'regroup') {
       const [squadName] = rest;
-      if (!squadName) throw new Error('Usage: pi-squads regroup <squad> [--focus <text>] [--plan]');
-      const result = regroupSquad({ cwd, squadName, focus: flags.focus || '', planOnly: Boolean(flags.plan) });
+      if (!squadName) throw new Error('Usage: pi-squads regroup <squad> [--focus <text>] [--plan] [--no-live]');
+      const windowsInfo = flags.noLive ? null : queryCommsWindows(process.env, { callerId: flags.callerId });
+      const result = regroupSquad({
+        cwd,
+        squadName,
+        focus: flags.focus || '',
+        planOnly: true,
+        windowsInfo,
+        callerId: flags.callerId,
+      });
       const lines = [
-        `${result.planOnly ? 'Regroup plan' : 'Regrouping'} squad "${result.squad.name}" (${result.seatsToWake.length} seat(s) to wake, ${result.pendingSeats.length} pending):`,
+        `Regroup plan for "${result.squad.name}" (${result.seatsToWake.length} seat(s) to wake, ${result.alreadyOnlineSeats?.length || 0} already online, ${result.pendingSeats.length} pending):`,
         ...result.seatsToWake.map((s) => `- wake ${s.peerName} (${s.runtime}, id=${s.peerId})`),
         ...result.pendingSeats.map((s) => `- pending ${s.peerName} (${s.runtime}, not yet bound)`),
       ];
@@ -875,15 +913,26 @@ export async function runCli(argv, io = DEFAULT_IO) {
 
     if (cmd === 'retire') {
       const [squadName] = rest;
-      if (!squadName || !flags.role) throw new Error('Usage: pi-squads retire <squad> --role <role> [--reason <text>]');
-      const result = retireSeat({ cwd, squadName, role: flags.role, reason: flags.reason || '' });
+      if (!squadName || !flags.role) throw new Error('Usage: pi-squads retire <squad> --role <role> [--reason <text>] [--closed]');
+      const windowsInfo = flags.noLive ? null : queryCommsWindows(process.env, { callerId: flags.callerId });
+      const result = retireSeat({
+        cwd,
+        squadName,
+        role: flags.role,
+        reason: flags.reason || '',
+        closed: Boolean(flags.closed),
+        windowsInfo,
+        callerId: flags.callerId,
+      });
       writeOut(
         io,
         jsonMode,
         result,
         result.alreadyRetired
-          ? `Seat "${result.seat.role}" is already retired.${result.stopTarget ? ` (Stop id=${result.stopTarget.peerId} if still running.)` : ''}`
-          : `Retired seat "${result.seat.role}" (${result.seat.peerName})${result.stopTarget ? ` — stop id=${result.stopTarget.peerId}` : ''}`
+          ? `Seat "${result.seat.role}" is already ${result.seat.state}.${result.stopTarget ? ` (Stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}=closed".)` : ''}`
+          : result.pendingStop
+            ? `Retiring seat "${result.seat.role}" (${result.seat.peerName}) — stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}=closed"`
+            : `Retired seat "${result.seat.role}" (${result.seat.peerName})`
       );
       return 0;
     }

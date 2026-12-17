@@ -14,9 +14,9 @@ Antigravity has no floating interactive modal, so `/pi-squads:squads` renders cl
    - Default (or "dashboard" / "overview"): `all` (Squads, Experts, Windows, and Guide) or `squads` if they only asked for teams.
    - Specific section: `squads`, `experts`, `windows`, or `guide`.
    - Pass `--all` if they asked across all projects.
-3. Run via `run_command`:
+3. Run via `run_command` (when connected to `pi-comms`, pass `--caller-id <your-session-id>` from `comms_status` so ownership matches chat status!):
    ```sh
-   pi-squads admin <squads|experts|windows|guide|all> --cwd "<workspace>"
+   pi-squads admin <squads|experts|windows|guide|all> [--caller-id "<session-id>"] --cwd "<workspace>"
    ```
    - If the Windows card reports an outdated or missing `pi-comms` CLI, also run `pi-squads doctor --cwd "<workspace>"` and show the plain-English upgrade fix cleanly.
 4. Present the returned box-drawn card(s) verbatim inside a fenced code block so alignment stays crisp, then immediately act as their cockpit with 2–4 short plain-English next options tailored to what the snapshot shows:

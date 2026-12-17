@@ -149,36 +149,52 @@ test('full lifecycle, batch bind, interrupted-stop retry, status consistency, an
     const st = JSON.parse((await execCli(['status', 'checkout', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.ok(st.squad.seats[0].kickoffText.includes(prepData.squad.charter));
 
-    // 5. Park transitions seats to parked AND retry still returns bound seatsToStop for interrupted-stop recovery
-    const park1 = JSON.parse((await execCli(['park', 'checkout', '--note=API audit done', `--cwd=${wsA}`, '--json'], home)).stdout);
-    assert.equal(park1.squad.status, 'parked');
+    // 5. Park is plan-first (never persists parked before receipt!), then receipts commits parked cleanly
+    const park1 = JSON.parse((await execCli(['park', 'checkout', '--note=API audit done', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(park1.squad.status, 'active'); // plan-first: still active until receipts!
     assert.equal(park1.alreadyParked, false);
     assert.deepEqual(park1.seatsToStop.map((s) => s.peerId), [peer1, peer2]);
 
-    const park2 = JSON.parse((await execCli(['park', 'checkout', `--cwd=${wsA}`, '--json'], home)).stdout);
+    const parkRec = JSON.parse(
+      (await execCli(['receipts', 'checkout', '--op=park', 'backend=closed', 'product-designer=closed', `--cwd=${wsA}`, '--json'], home)).stdout
+    );
+    assert.equal(parkRec.complete, true);
+    assert.equal(parkRec.squad.status, 'parked');
+
+    const park2 = JSON.parse((await execCli(['park', 'checkout', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(park2.alreadyParked, true);
-    assert.deepEqual(park2.seatsToStop.map((s) => s.peerId), [peer1, peer2]);
+    assert.deepEqual(park2.seatsToStop, []);
 
-    // 6. Regroup wakes parked seats
-    const reg = JSON.parse((await execCli(['regroup', 'checkout', '--focus=Promo API', `--cwd=${wsA}`, '--json'], home)).stdout);
-    assert.equal(reg.squad.status, 'active');
+    // 6. Regroup plans waking parked seats, then receipts commits active
+    const reg = JSON.parse((await execCli(['regroup', 'checkout', '--focus=Promo API', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(reg.squad.status, 'parked'); // plan-first until wake receipts!
     assert.equal(reg.seatsToWake.length, 2);
+    const regRec = JSON.parse(
+      (await execCli(['receipts', 'checkout', '--op=regroup', 'backend=woken', 'product-designer=woken', `--cwd=${wsA}`, '--json'], home)).stdout
+    );
+    assert.equal(regRec.complete, true);
+    assert.equal(regRec.squad.status, 'active');
 
-    // 7. Add pending seat + retire active seats -> aggregate status stays consistent ("preparing", not "active" or "retired")
+    // 7. Add pending seat + retire bound seats (pending-stop until receipts --op retire releases UUID!)
     const added = JSON.parse((await execCli(['add', 'checkout', 'ops:devops-engineer', '--runtime=pi', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(added.seat.role, 'ops');
 
-    const ret1 = JSON.parse((await execCli(['retire', 'checkout', '--role=backend', `--cwd=${wsA}`, '--json'], home)).stdout);
+    const ret1 = JSON.parse((await execCli(['retire', 'checkout', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(ret1.stopTarget.peerId, peer1);
-    const ret2 = JSON.parse((await execCli(['retire', 'checkout', '--role=product-designer', `--cwd=${wsA}`, '--json'], home)).stdout);
-    assert.equal(ret2.squad.status, 'preparing'); // only pending seat "ops" remains!
-    // Retrying retire still returns stopTarget for interrupted-stop recovery
-    const ret2Retry = JSON.parse((await execCli(['retire', 'checkout', '--role=product-designer', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(ret1.seat.state, 'retiring');
+    await execCli(['receipts', 'checkout', '--op=retire', 'backend=closed', `--cwd=${wsA}`, '--json'], home);
+
+    const ret2 = JSON.parse((await execCli(['retire', 'checkout', '--role=product-designer', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(ret2.seat.state, 'retiring');
+    // Retrying retire while still retiring returns stopTarget for interrupted-stop recovery
+    const ret2Retry = JSON.parse((await execCli(['retire', 'checkout', '--role=product-designer', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(ret2Retry.alreadyRetired, true);
     assert.equal(ret2Retry.stopTarget.peerId, peer2);
+    const ret2Done = JSON.parse((await execCli(['receipts', 'checkout', '--op=retire', 'product-designer=closed', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(ret2Done.squad.status, 'preparing'); // only pending seat "ops" remains!
 
-    // Retire last pending seat -> squad becomes "retired"; adding a new seat flips it back to "preparing"
-    const ret3 = JSON.parse((await execCli(['retire', 'checkout', '--role=ops', `--cwd=${wsA}`, '--json'], home)).stdout);
+    // Retire last pending seat (unbound -> retires immediately) -> squad becomes "retired"; adding a new seat flips it back to "preparing"
+    const ret3 = JSON.parse((await execCli(['retire', 'checkout', '--role=ops', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(ret3.squad.status, 'retired');
     const added2 = JSON.parse((await execCli(['add', 'checkout', 'qa:security-reviewer', '--runtime=pi', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(added2.squad.status, 'preparing');
@@ -304,11 +320,14 @@ test('Round 2 regressions: re-prepare preserves data, retired UUID reuse never s
     assert.equal(dupPeer.code, 1);
     assert.match(JSON.parse(dupPeer.stdout).error.message, /already bound/);
 
-    // 3. Retired UUID reused by active seat B must NOT be returned as stopTarget when retrying retire on A
+    // 3. Retired UUID cannot be stolen while retiring; once receipts --op retire confirms closed, reuse never stops active seat B
     assert.equal((await execCli(['bind', 'keep', `backend=${u1}`, `--cwd=${wsA}`, '--json'], home)).code, 0);
-    assert.equal((await execCli(['retire', 'keep', '--role=backend', `--cwd=${wsA}`, '--json'], home)).code, 0);
+    assert.equal((await execCli(['retire', 'keep', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).code, 0);
+    const stealWhileRetiring = await execCli(['bind', 'keep', `devops=${u1}`, `--cwd=${wsA}`, '--json'], home);
+    assert.equal(stealWhileRetiring.code, 1, 'UUID must stay reserved while seat is retiring');
+    assert.equal((await execCli(['receipts', 'keep', '--op=retire', 'backend=closed', `--cwd=${wsA}`, '--json'], home)).code, 0);
     assert.equal((await execCli(['bind', 'keep', `devops=${u1}`, `--cwd=${wsA}`, '--json'], home)).code, 0);
-    const retryRetireA = JSON.parse((await execCli(['retire', 'keep', '--role=backend', `--cwd=${wsA}`, '--json'], home)).stdout);
+    const retryRetireA = JSON.parse((await execCli(['retire', 'keep', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(retryRetireA.alreadyRetired, true);
     assert.equal(retryRetireA.stopTarget, null);
 
@@ -330,14 +349,17 @@ test('Round 2 regressions: re-prepare preserves data, retired UUID reuse never s
     const resolved = resolveExpert(wsA, 'backend-engineer');
     assert.equal(resolved.id, 'backend-engineer');
 
-    // 7. Cross-squad retired UUID reuse never returns active peer in Squad B as stopTarget in Squad A
+    // 7. Cross-squad retired UUID stays reserved until stop receipt, then reuse never stops Squad B
     const uCross = '99999999-9999-4999-8999-999999999999';
     await execCli(['prepare', 'squad-a', 'backend-engineer', `--cwd=${wsA}`, '--json'], home);
     await execCli(['prepare', 'squad-b', 'backend-engineer', `--cwd=${wsA}`, '--json'], home);
     await execCli(['bind', 'squad-a', `backend=${uCross}`, `--cwd=${wsA}`, '--json'], home);
-    await execCli(['retire', 'squad-a', '--role=backend', `--cwd=${wsA}`, '--json'], home);
+    await execCli(['retire', 'squad-a', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home);
+    const crossSteal = await execCli(['bind', 'squad-b', `backend=${uCross}`, `--cwd=${wsA}`, '--json'], home);
+    assert.equal(crossSteal.code, 1, 'Squad B must not claim Squad A UUID before retire stop receipt');
+    await execCli(['receipts', 'squad-a', '--op=retire', 'backend=closed', `--cwd=${wsA}`, '--json'], home);
     await execCli(['bind', 'squad-b', `backend=${uCross}`, `--cwd=${wsA}`, '--json'], home);
-    const crossRetry = JSON.parse((await execCli(['retire', 'squad-a', '--role=backend', `--cwd=${wsA}`, '--json'], home)).stdout);
+    const crossRetry = JSON.parse((await execCli(['retire', 'squad-a', '--role=backend', '--no-live', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(crossRetry.alreadyRetired, true);
     assert.equal(crossRetry.stopTarget, null);
 
@@ -1215,7 +1237,8 @@ test('v0.2a: shared cross-checkout peer-claim lock prevents concurrent duplicate
     // Parked squad (non-retired) STILL blocks another checkout's squad from claiming its UUID
     await execCli(['prepare', 'parked-one', 'backend:backend-engineer', `--cwd=${wsA}`, '--json'], home);
     await execCli(['bind', 'parked-one', `backend=${parkedUuid}`, `--cwd=${wsA}`, '--json'], home);
-    const parkRes = JSON.parse((await execCli(['park', 'parked-one', `--cwd=${wsA}`, '--json'], home)).stdout);
+    await execCli(['park', 'parked-one', '--no-live', `--cwd=${wsA}`, '--json'], home);
+    const parkRes = JSON.parse((await execCli(['receipts', 'parked-one', '--op=park', 'backend=closed', `--cwd=${wsA}`, '--json'], home)).stdout);
     assert.equal(parkRes.squad.status, 'parked');
 
     await execCli(['prepare', 'thief', 'backend:backend-engineer', `--cwd=${wsB}`, '--json'], home);
@@ -1387,17 +1410,22 @@ console.log(JSON.stringify({
       ['backend', 'designer'],
     );
 
-    // 6. Partial finish-confirm -> backend closed, designer failed -> stays closeout_incomplete with ONLY designer remaining
+    // 6. Partial finish-confirm -> backend closed, designer failed -> stays closeout_incomplete with designer + unresolved foreign ops remaining!
     const conf1 = JSON.parse(
       (await execCli(['finish-confirm', 'checkout', 'backend=closed', 'designer=failed', `--cwd=${ws}`, '--json'], home)).stdout,
     );
     assert.equal(conf1.ok, true);
     assert.equal(conf1.complete, false);
     assert.equal(conf1.squad.status, 'closeout_incomplete');
-    assert.equal(conf1.remainingStops.length, 1);
-    assert.equal(conf1.remainingStops[0].role, 'designer');
+    assert.deepEqual(conf1.remainingStops.map((s) => s.role).sort(), ['designer', 'ops']);
+    assert.equal(conf1.remainingStops.find((s) => s.role === 'ops').disposition, 'needs_takeover');
 
-    // 7. Retry finish -> idempotent: same closeoutId, ONLY designer in seatsToStop, zero duplicate loose ends or lessons!
+    // Roster is frozen during closeout_incomplete (cannot add/bind/checkpoint/park!)
+    const blockedAddDuringClose = await execCli(['add', 'checkout', 'frontend-engineer', `--cwd=${ws}`, '--json'], home);
+    assert.equal(blockedAddDuringClose.code, 1);
+    assert.match(blockedAddDuringClose.stdout, /sealed closeout in progress/i);
+
+    // 7. Retry finish -> idempotent: same closeoutId, ONLY designer in stoppable seatsToStop (ops still needs_takeover), zero duplicate loose ends or lessons!
     const finRetry = JSON.parse(
       (
         await execCli(
@@ -1422,9 +1450,16 @@ console.log(JSON.stringify({
     assert.equal(finRetry.closeout.closeoutId, fin1.closeout.closeoutId);
     assert.deepEqual(finRetry.seatsToStop.map((s) => s.role), ['designer']);
 
-    // 8. Final finish-confirm -> transitions to archived read-only 'finished'
-    const conf2 = JSON.parse(
+    // 8. Closing designer alone keeps closeout_incomplete until foreign ops is taken over or explicitly accepted_open
+    const confDesignerOnly = JSON.parse(
       (await execCli(['finish-confirm', 'checkout', 'designer=closed', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(confDesignerOnly.complete, false);
+    assert.equal(confDesignerOnly.squad.status, 'closeout_incomplete');
+    assert.deepEqual(confDesignerOnly.remainingStops.map((s) => s.role), ['ops']);
+
+    const conf2 = JSON.parse(
+      (await execCli(['finish-confirm', 'checkout', 'ops=accepted_open', `--cwd=${ws}`, '--json'], home)).stdout,
     );
     assert.equal(conf2.ok, true);
     assert.equal(conf2.complete, true);
@@ -1665,9 +1700,9 @@ console.log(JSON.stringify({
     assert.match(added.spawnSpec.kickoffText, /Personal Notebook/);
     assert.match(added.spawnSpec.kickoffText, /Check tax rounding\?/);
 
-    // 2. Partial park --plan retry skips already-parked seats
+    // 2. Partial park --plan retry skips already-parked seats (using --no-live since fakeComms keeps uLive permanently online for step 3)
     await execCli(['receipts', 'reg', '--op=park', 'backend=closed', 'designer=failed', `--cwd=${ws}`, '--json'], home);
-    const parkRetry = JSON.parse((await execCli(['park', 'reg', '--plan', `--cwd=${ws}`, '--json'], home)).stdout);
+    const parkRetry = JSON.parse((await execCli(['park', 'reg', '--plan', '--no-live', `--cwd=${ws}`, '--json'], home)).stdout);
     assert.ok(!parkRetry.seatsToStop.some((s) => s.role === 'backend'), 'already-parked seat must not repeat in park --plan');
     assert.ok(parkRetry.seatsToStop.some((s) => s.role === 'designer'), 'failed seat must remain in park --plan');
 
@@ -1732,6 +1767,123 @@ console.log(JSON.stringify({
     const rep2Bad = await execCli(['memory', 'replace-lesson', ls.recorded[0].id, 'Rule v3', '--area=billing', `--cwd=${ws}`, '--json'], home);
     assert.equal(rep2Bad.code, 1);
     assert.match(rep2Bad.stdout, /already superseded/i);
+  } finally {
+    if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
+    else process.env.PI_COMMS_BIN = prevCommsBin;
+    if (prevHome === undefined) delete process.env.PI_SQUADS_HOME;
+    else process.env.PI_SQUADS_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.2a council blockers: missing/foreign stay incomplete, crash-safe memory replay, live regroup wake, charter parity, unborn git, LE-ID carry', async () => {
+  const { root, home, wsA: ws } = makeTempEnv();
+  const unbornRepo = path.join(root, 'unborn-git');
+  fs.mkdirSync(unbornRepo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: unbornRepo, stdio: 'pipe' });
+
+  const uMissing = 'a1111111-1111-4111-8111-111111111111';
+  const uOffline = 'a2222222-2222-4222-8222-222222222222';
+  const fakeComms = path.join(root, 'fake-pi-comms-council');
+  fs.writeFileSync(
+    fakeComms,
+    `#!/usr/bin/env node
+console.log(JSON.stringify({
+  ok: true,
+  brokerOnline: true,
+  peers: [
+    { id: ${JSON.stringify(uOffline)}, name: 'c1.designer', runtime: 'pi', status: 'offline', managed: false },
+  ],
+  leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
+}));
+`,
+    'utf8',
+  );
+  fs.chmodSync(fakeComms, 0o755);
+
+  const prevCommsBin = process.env.PI_COMMS_BIN;
+  const prevHome = process.env.PI_SQUADS_HOME;
+  process.env.PI_COMMS_BIN = fakeComms;
+  process.env.PI_SQUADS_HOME = home;
+  try {
+    // 1. Unborn Git repo detected as Git (commit: null, never falsely "clean working tree" if dirty is null)
+    const prepUnborn = JSON.parse((await execCli(['prepare', 'u1', 'backend:backend-engineer', `--cwd=${unbornRepo}`, '--json'], home)).stdout);
+    const cpUnborn = JSON.parse((await execCli(['checkpoint', 'u1', '--summary=Initial check', `--cwd=${unbornRepo}`, '--json'], home)).stdout);
+    assert.equal(cpUnborn.checkpoint.checkoutEvidence.isGit, true);
+    assert.equal(cpUnborn.checkpoint.checkoutEvidence.commit, null);
+    assert.match(fs.readFileSync(cpUnborn.checkpoint.filePath, 'utf8'), /main@unborn/);
+    assert.ok(prepUnborn.ok);
+
+    // 2. Live-reconciled regroup wakes a manually closed seat even if saved seat.state is still 'active'
+    await execCli(['prepare', 'c1', 'backend:backend-engineer', 'designer:product-designer', '--goal=Old goal', `--cwd=${ws}`, '--json'], home);
+    await execCli(['bind', 'c1', `backend=${uMissing}`, `designer=${uOffline}`, `--cwd=${ws}`, '--json'], home);
+    const regPlan = JSON.parse((await execCli(['regroup', 'c1', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.ok(regPlan.seatsToWake.some((s) => s.role === 'designer'), 'manually closed saved_offline seat must appear in regroup seatsToWake');
+
+    // 3. CHARTER.md goal edit reflects identically in CLI status AND admin squads (with Work: line rendered)
+    const stBefore = JSON.parse((await execCli(['status', 'c1', `--cwd=${ws}`, '--json'], home)).stdout);
+    const charterRaw = fs.readFileSync(stBefore.squad.charter, 'utf8').replace('Old goal', 'New charter scope');
+    fs.writeFileSync(stBefore.squad.charter, charterRaw, 'utf8');
+    const stAfter = JSON.parse((await execCli(['status', 'c1', `--cwd=${ws}`, '--json'], home)).stdout);
+    const admAfter = JSON.parse((await execCli(['admin', 'squads', `--cwd=${ws}`, '--json'], home)).stdout);
+    const admCard = (await execCli(['admin', 'squads', `--cwd=${ws}`], home)).stdout;
+    assert.equal(stAfter.workSummary, 'Goal: New charter scope');
+    assert.equal(admAfter.squads.find((s) => s.name === 'c1').workSummary, 'Goal: New charter scope');
+    assert.match(admCard, /New charter scope/);
+
+    // 4. Carrying Checkpoint loose end ID forward ("LE-001: reworded") updates LE-001 without duplicating!
+    const cp1 = JSON.parse(
+      (await execCli(['checkpoint', 'c1', '--summary=Mid', '--loose-end=Original follow-up', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(cp1.checkpoint.looseEnds[0].id, 'LE-001');
+
+    // 5. Missing broker row keeps Finish in closeout_incomplete (NEVER falsely archived!), default outcome is 'unverified'
+    const fin = JSON.parse(
+      (
+        await execCli(
+          [
+            'finish',
+            'c1',
+            '--summary=Wrapped up',
+            '--loose-end=LE-001: Reworded follow-up at finish',
+            '--lesson=Always check broker inventory',
+            `--cwd=${ws}`,
+            '--json',
+          ],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(fin.closeout.workOutcome, 'unverified');
+    assert.equal(fin.squad.status, 'closeout_incomplete');
+    assert.equal(fin.unresolvedDispositions.length, 1);
+    assert.equal(fin.unresolvedDispositions[0].disposition, 'missing_unverified');
+    assert.equal(fin.closeout.looseEndIds.length, 1);
+    assert.equal(fin.closeout.looseEndIds[0], 'LE-001');
+    assert.equal(fin.closeout.lessonIds.length, 1);
+
+    // 6. Simulate crash before memorySynced flipped true (with lesson already recorded in memory.json) -> retry replays without losing lessonIds!
+    const manifestPath = path.join(fin.squad.squadDir, 'squad.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest.closeout.memorySynced = false;
+    manifest.closeout.approvedLessons = [];
+    manifest.closeout.lessonIds = [];
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
+    const replay = JSON.parse((await execCli(['finish', 'c1', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.equal(replay.resumedRetry, true);
+    assert.equal(replay.closeout.memorySynced, true);
+    assert.equal(replay.closeout.lessonIds.length, 1, 'crash replay must preserve existing lesson IDs');
+    assert.equal(replay.closeout.summary, 'Wrapped up', 'bare retry must preserve journaled summary');
+
+    // Confirm missing seat explicitly -> finishes cleanly; memory still has ONLY LE-001 (reworded, zero duplicate)
+    const done = JSON.parse((await execCli(['finish-confirm', 'c1', 'backend=already_closed', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.equal(done.complete, true);
+    assert.equal(done.squad.status, 'finished');
+    const mem = JSON.parse((await execCli(['memory', 'show', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.equal(mem.totalOpenLooseEnds, 1);
+    assert.equal(mem.looseEnds[0].id, 'LE-001');
+    assert.equal(mem.looseEnds[0].text, 'Reworded follow-up at finish');
   } finally {
     if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
     else process.env.PI_COMMS_BIN = prevCommsBin;

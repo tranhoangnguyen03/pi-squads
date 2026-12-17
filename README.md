@@ -86,15 +86,17 @@ pi-squads formations
 pi-comms cleanup
 pi-comms cleanup --mode close_orphans
 
-# Squad lifecycle (run by Main alongside pi-comms comms_windows)
+# Squad lifecycle (run by Main alongside pi-comms comms_windows — receipt-verified)
 pi-squads prepare checkout backend:backend-engineer designer:product-designer --goal "Redesign checkout flow" --area checkout --json
 pi-squads bind checkout backend=<uuid1> designer=<uuid2> --json
-pi-squads status checkout --json
+pi-squads status checkout --caller-id <self-uuid> --json
 pi-squads checkpoint checkout --summary "Payment API audited; UI copy next" --loose-end "Add retry backoff for 429s" --json
 pi-squads park checkout --note "API audit complete" --json
+pi-squads receipts checkout --op park backend=closed designer=closed --json
 pi-squads regroup checkout --focus "Build promo-code endpoint" --json
-pi-squads finish checkout --preview --json
-pi-squads finish checkout --summary "Checkout shipped" --outcome met --loose-end "Remove legacy flag after rollout" --json
+pi-squads receipts checkout --op regroup backend=woken designer=woken --json
+pi-squads finish checkout --preview --caller-id <self-uuid> --confirmed backend,designer --json
+pi-squads finish checkout --summary "Checkout shipped" --outcome met --loose-end "LE-001: Add retry backoff for 429s" --caller-id <self-uuid> --json
 pi-squads finish-confirm checkout backend=closed designer=closed --json
 
 # Per-project memory (open loose ends & approved lessons)

@@ -7,7 +7,7 @@ import { listExperts } from './experts.mjs';
 import { listFormations } from './formations.mjs';
 import { queryProjectMemory } from './memory.mjs';
 import { canonicalizeWorkspace, getSquadsHome, resolveProjectIdentity } from './paths.mjs';
-import { listSquads, reconcileSquadStatus } from './squad-store.mjs';
+import { listSquads, readGoalFromCharter, reconcileSquadStatus } from './squad-store.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -541,20 +541,6 @@ export async function runCommsCleanup({ mode = 'scan', toOwnerId, runtime, env =
   }
 }
 
-function readGoalFromCharter(charterPath) {
-  if (!charterPath || !fs.existsSync(charterPath)) return '';
-  try {
-    const raw = fs.readFileSync(charterPath, 'utf8').replace(/\r\n/g, '\n');
-    const match = /^##\s+Goal\s*\n+([^\n]+)/m.exec(raw);
-    if (!match) return '';
-    const line = match[1].trim();
-    if (line.startsWith('_Describe the shared mission')) return '';
-    return line;
-  } catch {
-    return '';
-  }
-}
-
 function loadDetailedSquads({ cwd, all }) {
   const summaries = listSquads({ cwd, all });
   const detailed = [];
@@ -727,6 +713,9 @@ export function renderSquadsTab(snapshot, { interactive = false } = {}) {
       }
       if (sq.goal) {
         lines.push(boxLine(`  Goal: ${sq.goal}`));
+      }
+      if (sq.workSummary && sq.workSummary !== `Goal: ${sq.goal}`) {
+        lines.push(boxLine(`  Work: ${sq.workSummary}`));
       }
       if (sq.windowSummary) {
         lines.push(boxLine(`  Windows: ${sq.windowSummary}`));
