@@ -3,181 +3,56 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveExpert } from './experts.mjs';
 import { resolveFormation } from './formations.mjs';
+import { withFileLock, writeJsonAtomic } from './locks.mjs';
+import { normalizeArea, queryProjectMemory, recordLessons, recordLooseEnds } from './memory.mjs';
 import {
   canonicalizeWorkspace,
+  captureCheckoutEvidence,
   getSquadDir,
   getSquadsHome,
   getWorkspaceSquadsDir,
+  resolveProjectIdentity,
   validateSlug,
 } from './paths.mjs';
 import {
   formatLogEntry,
   renderCharter,
+  renderCheckpointMarkdown,
+  renderCloseoutMarkdown,
+  renderFrozenSeatBrief,
   renderKickoffMessage,
-  renderMemberBrief,
+  renderMemberNotebook,
   renderRegroupMessage,
+  renderReplacementBrief,
   syncCharterRoster,
 } from './render.mjs';
 
-const SQUAD_SCHEMA = 1;
+const SQUAD_SCHEMA = 2;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const LOCK_STALE_MS = 15_000;
-const LOCK_WAIT_MS = 5_000;
 
 function squadJsonPath(squadDir) {
   return path.join(squadDir, 'squad.json');
 }
 
-function sleepSync(ms) {
-  const arr = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(arr, 0, 0, ms);
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-function readLockOwner(lockPath) {
-  try {
-    return JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function parseLockEpoch(fileName) {
-  const match = /^lock\.(\d+)$/.exec(fileName);
-  return match ? Number(match[1]) : null;
-}
-
-function listLockEpochs(lockDir) {
-  if (!fs.existsSync(lockDir)) return [];
-  const epochs = [];
-  for (const entry of fs.readdirSync(lockDir)) {
-    const epoch = parseLockEpoch(entry);
-    if (epoch !== null) epochs.push(epoch);
-  }
-  return epochs.sort((a, b) => a - b);
-}
-
 function withSquadLock(squadDir, fn) {
   const lockDir = path.join(path.dirname(squadDir), '.locks', path.basename(squadDir));
-  fs.mkdirSync(lockDir, { recursive: true });
-  const token = `${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  let myEpoch = null;
-  let myLockPath = null;
-
-  while (myEpoch === null) {
-    const epochs = listLockEpochs(lockDir);
-    const maxEpoch = epochs.length > 0 ? epochs[epochs.length - 1] : 0;
-
-    let canAdvance = maxEpoch === 0;
-    if (maxEpoch > 0) {
-      const currentPath = path.join(lockDir, `lock.${maxEpoch}`);
-      const owner = readLockOwner(currentPath);
-      if (owner?.state === 'released') {
-        canAdvance = true;
-      } else if (owner?.state === 'held' && owner.pid) {
-        canAdvance = !isPidAlive(owner.pid);
-      } else {
-        try {
-          const stat = fs.statSync(currentPath);
-          canAdvance = Date.now() - stat.mtimeMs > LOCK_STALE_MS;
-        } catch {
-          canAdvance = true;
-        }
-      }
-    }
-
-    if (canAdvance) {
-      const nextEpoch = maxEpoch + 1;
-      const candidatePath = path.join(lockDir, `lock.${nextEpoch}`);
-      const tmpPath = path.join(lockDir, `.cand-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
-      let published = false;
-      try {
-        // Write full owner record first, then publish exclusively via atomic linkSync (never an empty epoch file)
-        fs.writeFileSync(
-          tmpPath,
-          `${JSON.stringify({ state: 'held', epoch: nextEpoch, pid: process.pid, token })}\n`,
-          'utf8'
-        );
-        try {
-          fs.linkSync(tmpPath, candidatePath);
-          published = true;
-        } catch (err) {
-          if (err?.code !== 'EEXIST') throw err;
-        }
-      } finally {
-        try {
-          fs.rmSync(tmpPath, { force: true });
-        } catch {
-          // ignore
-        }
-      }
-
-      if (published) {
-        const afterEpochs = listLockEpochs(lockDir);
-        const afterMax = afterEpochs.length > 0 ? afterEpochs[afterEpochs.length - 1] : nextEpoch;
-        if (afterMax === nextEpoch) {
-          myEpoch = nextEpoch;
-          myLockPath = candidatePath;
-          // Prune strictly older epochs; never touch current or newer epochs
-          for (const oldEpoch of afterEpochs) {
-            if (oldEpoch < nextEpoch) {
-              try {
-                fs.rmSync(path.join(lockDir, `lock.${oldEpoch}`), { force: true });
-              } catch {
-                // ignore
-              }
-            }
-          }
-          break;
-        }
-        // A higher epoch already won while we were advancing; drop only our superseded file and retry
-        try {
-          fs.rmSync(candidatePath, { force: true });
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    if (Date.now() >= deadline) {
-      throw new Error(`Timed out waiting for squad lock (${lockDir}). Retry the command.`);
-    }
-    sleepSync(15);
-  }
-
-  try {
-    return fn();
-  } finally {
-    // Release by transitioning our epoch file to "released" (epoch never moves backward)
-    try {
-      const current = readLockOwner(myLockPath);
-      if (current?.token === token) {
-        writeJsonAtomic(myLockPath, { state: 'released', epoch: myEpoch, releasedAt: new Date().toISOString() });
-      }
-    } catch {
-      // ignore
-    }
-  }
+  return withFileLock(lockDir, fn);
 }
 
-function writeJsonAtomic(filePath, value) {
-  const suffix = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-  const tmpPath = `${filePath}.tmp.${suffix}`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpPath, filePath);
+/**
+ * Shared cross-checkout window-claim lock so two concurrent commands in different
+ * squads or different Git worktrees cannot simultaneously claim the same peer UUID.
+ */
+function withPeerClaimLock(fn, env = process.env) {
+  const lockDir = path.join(getSquadsHome(env), '.locks', 'peer-claims');
+  return withFileLock(lockDir, fn);
 }
 
-export function computeSquadStatus(seats) {
+export function computeSquadStatus(seats, squad = null) {
+  if (squad?.closeout) {
+    if (squad.closeout.closureState === 'complete') return 'finished';
+    if (squad.closeout.closureState === 'incomplete') return 'closeout_incomplete';
+  }
   if (seats.some((s) => s.state === 'active')) return 'active';
   if (seats.some((s) => s.state === 'parked')) return 'parked';
   if (seats.some((s) => s.state === 'pending')) return 'preparing';
@@ -207,11 +82,19 @@ function loadSquadFile(cwd, squadName) {
   const manifestPath = squadJsonPath(squadDir);
   if (!fs.existsSync(manifestPath)) {
     throw new Error(
-      `Squad "${squadName}" was not found for workspace "${canonicalizeWorkspace(cwd)}". Run "pi-squads list --all" to see saved squads.`
+      `Squad "${squadName}" was not found for checkout "${canonicalizeWorkspace(cwd)}". Run "pi-squads list --all" to see saved squads.`
     );
   }
   const squad = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   return { squad, squadDir, manifestPath };
+}
+
+function assertSquadNotFinished(squad, action) {
+  if (squad.status === 'finished' || squad.closeout?.closureState === 'complete') {
+    throw new Error(
+      `Squad "${squad.name}" is finished (archived read-only) and cannot "${action}". Prepare a new squad to continue work.`
+    );
+  }
 }
 
 function parseSeatInput(rawSpec) {
@@ -274,32 +157,85 @@ function resolveSeatOverrides(seats, overrideMap, flagLabel) {
   return byRole;
 }
 
+/**
+ * Scan ALL non-retired seats across ALL squads & checkouts (both active AND parked!)
+ * to find any conflicting claim on `peerId`.
+ */
+export function findConflictingPeerClaim(peerId, currentSquadDir, currentRole, env = process.env) {
+  const cleanId = String(peerId || '').trim().toLowerCase();
+  if (!cleanId) return null;
+  const workspacesRoot = path.join(getSquadsHome(env), 'workspaces');
+  if (!fs.existsSync(workspacesRoot)) return null;
+
+  for (const wsEntry of fs.readdirSync(workspacesRoot, { withFileTypes: true })) {
+    if (!wsEntry.isDirectory()) continue;
+    const squadsDir = path.join(workspacesRoot, wsEntry.name, 'squads');
+    if (!fs.existsSync(squadsDir)) continue;
+    for (const sqEntry of fs.readdirSync(squadsDir, { withFileTypes: true })) {
+      if (!sqEntry.isDirectory()) continue;
+      const candidateDir = path.join(squadsDir, sqEntry.name);
+      const manifestPath = squadJsonPath(candidateDir);
+      if (!fs.existsSync(manifestPath)) continue;
+      try {
+        const other = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        if (other.status === 'finished' || other.closeout?.closureState === 'complete') continue;
+        for (const s of other.seats || []) {
+          if (candidateDir === currentSquadDir && s.role === currentRole) continue;
+          if (s.state !== 'retired' && s.state !== 'closed' && s.peerId?.toLowerCase() === cleanId) {
+            return {
+              squadName: other.name,
+              squadDir: candidateDir,
+              workspace: other.workspace,
+              squadStatus: other.status,
+              role: s.role,
+              seatState: s.state,
+            };
+          }
+        }
+      } catch {
+        // ignore unreadable manifests
+      }
+    }
+  }
+  return null;
+}
+
 export function prepareSquad({
   cwd = process.cwd(),
   squadName,
   expertSpecs = [],
   formationName,
   goal = '',
+  doneWhen = '',
+  outOfBounds = '',
+  area = 'general',
   runtimeOverrides = {},
   modelOverrides = {},
   dryRun = false,
+  env = process.env,
 }) {
   validateSlug(squadName, 'squad name');
   const workspace = canonicalizeWorkspace(cwd);
-  const squadDir = getSquadDir(workspace, squadName);
+  const projectIdentity = resolveProjectIdentity(workspace, env);
+  const cleanArea = normalizeArea(area);
+  const squadDir = getSquadDir(workspace, squadName, env);
 
   const buildPlan = () => {
     const manifestPath = squadJsonPath(squadDir);
+    let existingMissionId = null;
     if (fs.existsSync(manifestPath)) {
       const existing = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
       const allPending =
+        existing.status !== 'finished' &&
+        !existing.closeout &&
         Array.isArray(existing.seats) &&
         existing.seats.every((s) => s.state === 'pending' && !s.peerId);
       if (!allPending) {
         throw new Error(
-          `Squad "${squadName}" already exists for workspace "${workspace}" (${squadDir}) with bound seats. Use "regroup", "add", or choose a new squad name.`
+          `Squad "${squadName}" already exists for checkout "${workspace}" (${squadDir}) with bound or closed seats. Use "regroup", "add", or choose a new squad name.`
         );
       }
+      existingMissionId = existing.missionId || null;
     }
 
     let requestedSeats = [];
@@ -355,7 +291,8 @@ export function prepareSquad({
       );
       const model = modelByRole.get(role) ?? modelOverrides['*'] ?? req.model ?? expert.model;
       const peerName = `${squadName}.${role}`;
-      const briefPath = path.join(squadDir, 'members', `${role}.md`);
+      const notesPath = path.join(squadDir, 'members', `${role}.md`);
+      const frozenBriefPath = path.join(squadDir, 'members', `${role}.brief.md`);
 
       return {
         role,
@@ -366,7 +303,9 @@ export function prepareSquad({
         peerName,
         peerId: null,
         cwd: workspace,
-        briefPath,
+        briefPath: notesPath, // backward-compatible alias to personal notebook
+        notesPath,
+        frozenBriefPath,
         kickoffMessageId: null,
         state: 'pending',
         _expertObj: expert,
@@ -374,20 +313,33 @@ export function prepareSquad({
     });
 
     const createdAt = new Date().toISOString();
+    const missionId = existingMissionId || crypto.randomUUID();
     const charterPath = path.join(squadDir, 'CHARTER.md');
     const logPath = path.join(squadDir, 'log.md');
     const artifactsDir = path.join(squadDir, 'artifacts');
     const membersDir = path.join(squadDir, 'members');
+    const checkoutEvidence = captureCheckoutEvidence(workspace);
+
+    // Pull bounded Per-Project Memory (Part 5) for this project & area
+    const memoryBrief = queryProjectMemory({ cwd: workspace, area: cleanArea, env });
 
     const storedSeats = resolvedSeats.map(({ _expertObj, ...rest }) => rest);
     const squad = {
       schema: SQUAD_SCHEMA,
+      missionId,
       name: squadName,
       workspace,
+      checkoutKey: projectIdentity.checkoutKey,
+      projectKey: projectIdentity.projectKey,
+      area: cleanArea,
       squadDir,
       status: computeSquadStatus(storedSeats),
       topology: 'hub-spoke',
       ...(formationName ? { formation: formationName } : {}),
+      ...(goal ? { goal } : {}),
+      ...(doneWhen ? { doneWhen } : {}),
+      ...(outOfBounds ? { outOfBounds } : {}),
+      launchCheckout: checkoutEvidence,
       createdAt,
       updatedAt: createdAt,
       charter: charterPath,
@@ -404,6 +356,8 @@ export function prepareSquad({
       cwd: seat.cwd,
       ...(seat.model ? { model: seat.model } : {}),
       briefPath: seat.briefPath,
+      notesPath: seat.notesPath,
+      frozenBriefPath: seat.frozenBriefPath,
       kickoffText: renderKickoffMessage({
         squadName,
         seat,
@@ -414,16 +368,19 @@ export function prepareSquad({
     }));
 
     if (dryRun) {
-      return { dryRun: true, squad, spawnSpecs };
+      return { dryRun: true, squad, spawnSpecs, memoryBrief };
     }
 
     const isRePrepare = fs.existsSync(manifestPath);
     fs.mkdirSync(membersDir, { recursive: true });
     fs.mkdirSync(artifactsDir, { recursive: true });
 
-    // Remove only stale member briefs for roles dropped during re-prepare; preserve artifacts, log, and charter edits
+    // Remove only stale member files for roles dropped during re-prepare; preserve artifacts, log, and charter edits
     if (isRePrepare) {
-      const nextRoleFiles = new Set(resolvedSeats.map((s) => `${s.role}.md`));
+      const nextRoleFiles = new Set([
+        ...resolvedSeats.map((s) => `${s.role}.md`),
+        ...resolvedSeats.map((s) => `${s.role}.brief.md`),
+      ]);
       for (const entry of fs.readdirSync(membersDir, { withFileTypes: true })) {
         if (entry.isFile() && entry.name.endsWith('.md') && !nextRoleFiles.has(entry.name)) {
           fs.rmSync(path.join(membersDir, entry.name), { force: true });
@@ -439,8 +396,13 @@ export function prepareSquad({
         charterPath,
         renderCharter({
           squadName,
+          missionId,
           workspace,
+          projectKey: projectIdentity.projectKey,
+          area: cleanArea,
           goal,
+          doneWhen,
+          outOfBounds,
           seats: resolvedSeats,
           createdAt,
           logPath,
@@ -450,26 +412,48 @@ export function prepareSquad({
       );
     }
 
+    // Resolve once, freeze once: write immutable frozen brief separately from writable personal notebook
     for (const seat of resolvedSeats) {
       fs.writeFileSync(
-        seat.briefPath,
-        renderMemberBrief({
+        seat.frozenBriefPath,
+        renderFrozenSeatBrief({
           squadName,
+          missionId,
           workspace,
           seat,
           expert: seat._expertObj,
           charterPath,
           logPath,
           artifactsDir,
+          goal,
+          doneWhen,
+          outOfBounds,
+          frozenAt: createdAt,
         }),
         'utf8'
       );
+      if (!isRePrepare || !fs.existsSync(seat.notesPath)) {
+        fs.writeFileSync(
+          seat.notesPath,
+          renderMemberNotebook({
+            squadName,
+            workspace,
+            seat,
+            expert: seat._expertObj,
+            frozenBriefPath: seat.frozenBriefPath,
+            charterPath,
+            logPath,
+            artifactsDir,
+          }),
+          'utf8'
+        );
+      }
     }
 
     const logEntry = formatLogEntry({
       timestamp: createdAt,
       who: 'Main',
-      text: `${isRePrepare ? 'Re-prepared' : 'Prepared'} squad "${squadName}" with seats: ${resolvedSeats.map((s) => `${s.role} (${s.expert}/${s.runtime})`).join(', ')}.${goal ? ` Goal: ${goal}` : ''}`,
+      text: `${isRePrepare ? 'Re-prepared' : 'Prepared'} squad "${squadName}" (mission ${missionId.slice(0, 8)}, area: ${cleanArea}) with seats: ${resolvedSeats.map((s) => `${s.role} (${s.expert}/${s.runtime})`).join(', ')}.${goal ? ` Goal: ${goal}` : ''}`,
     });
     if (isRePrepare && fs.existsSync(logPath)) {
       fs.appendFileSync(logPath, logEntry, 'utf8');
@@ -479,81 +463,285 @@ export function prepareSquad({
     }
     writeJsonAtomic(manifestPath, squad);
 
-    return { dryRun: false, squad, spawnSpecs };
+    return { dryRun: false, squad, spawnSpecs, memoryBrief };
   };
 
   return dryRun ? buildPlan() : withSquadLock(squadDir, buildPlan);
 }
 
-export function bindSeats({ cwd = process.cwd(), squadName, bindings }) {
+export function bindSeats({ cwd = process.cwd(), squadName, bindings, env = process.env }) {
   if (!Array.isArray(bindings) || bindings.length === 0) {
     throw new Error('Provide at least one seat binding (--role <role> --peer-id <uuid> or <role>=<uuid>).');
   }
-  const squadDir = getSquadDir(cwd, squadName);
-  return withSquadLock(squadDir, () => {
-    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
-    const now = new Date().toISOString();
-    const bound = [];
-    const seenRoles = new Set();
+  const squadDir = getSquadDir(cwd, squadName, env);
+  // Acquire shared cross-checkout peer-claim lock BEFORE squad lock so two squads/checkouts
+  // can never race to claim the exact same peer UUID.
+  return withPeerClaimLock(
+    () =>
+      withSquadLock(squadDir, () => {
+        const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+        assertSquadNotFinished(squad, 'bind seats');
+        const now = new Date().toISOString();
+        const bound = [];
+        const seenRoles = new Set();
+        const seenPeerIds = new Set();
 
-    for (const item of bindings) {
-      const role = validateSlug(item.role, 'role');
-      if (seenRoles.has(role)) {
-        throw new Error(`Duplicate role "${role}" in bind call. Specify each role at most once.`);
-      }
-      seenRoles.add(role);
-      const peerId = validateUuid(item.peerId, 'peer-id');
-      const seat = squad.seats.find((s) => s.role === role);
-      if (!seat) {
-        throw new Error(`Role "${role}" not found in squad "${squadName}".`);
-      }
-      const duplicate = squad.seats.find(
-        (s) => s.role !== role && s.state !== 'retired' && s.peerId === peerId
-      );
-      if (duplicate) {
-        throw new Error(
-          `Peer UUID "${peerId}" is already bound to seat "${duplicate.role}" in squad "${squadName}".`
-        );
-      }
+        for (const item of bindings) {
+          const role = validateSlug(item.role, 'role');
+          if (seenRoles.has(role)) {
+            throw new Error(`Duplicate role "${role}" in bind call. Specify each role at most once.`);
+          }
+          seenRoles.add(role);
+          const peerId = validateUuid(item.peerId, 'peer-id');
+          if (seenPeerIds.has(peerId)) {
+            throw new Error(`Peer UUID "${peerId}" is already bound in this bind call.`);
+          }
+          seenPeerIds.add(peerId);
 
-      seat.peerId = peerId;
-      seat.state = 'active';
-      seat.boundAt = now;
-      delete seat.retiredAt;
-      delete seat.retiredReason;
-      if (item.kickoffMessageId) {
-        seat.kickoffMessageId = String(item.kickoffMessageId).trim();
-      }
-      bound.push(seat);
+          const seat = squad.seats.find((s) => s.role === role);
+          if (!seat) {
+            throw new Error(`Role "${role}" not found in squad "${squadName}".`);
+          }
+          const duplicateInSquad = squad.seats.find(
+            (s) => s.role !== role && s.state !== 'retired' && s.state !== 'closed' && s.peerId === peerId
+          );
+          if (duplicateInSquad) {
+            throw new Error(
+              `Peer UUID "${peerId}" is already bound to seat "${duplicateInSquad.role}" in squad "${squadName}".`
+            );
+          }
+
+          // Cross-squad & cross-checkout claim guard across ALL non-retired teams (active AND parked!)
+          const conflict = findConflictingPeerClaim(peerId, squadDir, role, env);
+          if (conflict) {
+            throw new Error(
+              `Peer UUID "${peerId}" is already claimed by seat "${conflict.role}" (${conflict.seatState}) in squad "${conflict.squadName}" (${conflict.workspace}). Retire or finish that seat first before binding it here.`
+            );
+          }
+
+          seat.peerId = peerId;
+          seat.state = 'active';
+          seat.windowDisposition = 'online';
+          seat.boundAt = now;
+          delete seat.retiredAt;
+          delete seat.retiredReason;
+          if (item.kickoffMessageId) {
+            seat.kickoffMessageId = String(item.kickoffMessageId).trim();
+          }
+          bound.push(seat);
+        }
+
+        squad.status = computeSquadStatus(squad.seats, squad);
+        squad.updatedAt = now;
+        writeJsonAtomic(manifestPath, squad);
+        updateCharterFile(squad);
+
+        const logLines = bound
+          .map((seat) =>
+            formatLogEntry({
+              timestamp: now,
+              who: 'Main',
+              text: `Bound seat "${seat.role}" (${seat.peerName}) to peer ${seat.peerId}.`,
+            })
+          )
+          .join('');
+        fs.appendFileSync(squad.log, logLines, 'utf8');
+
+        return { squad, seat: bound[0], boundSeats: bound };
+      }),
+    env
+  );
+}
+
+export function bindSeat({ cwd = process.cwd(), squadName, role, peerId, kickoffMessageId, env = process.env }) {
+  return bindSeats({ cwd, squadName, bindings: [{ role, peerId, kickoffMessageId }], env });
+}
+
+/**
+ * Shared live-window & work-status reconciliation (used identically by CLI `status`,
+ * `planFinish`, and Dashboard `admin`).
+ * Never confuses "discovery failed / unknown" with "missing" or "closed".
+ */
+export function reconcileSquadStatus({ squad, windowsInfo = null, callerId = null }) {
+  const discoveryFailed = Boolean(
+    windowsInfo && (!windowsInfo.available || windowsInfo.error)
+  );
+  const peerById = new Map();
+  if (windowsInfo && !discoveryFailed && Array.isArray(windowsInfo.peers)) {
+    for (const p of windowsInfo.peers) {
+      if (p?.id) peerById.set(String(p.id).toLowerCase(), p);
+    }
+  }
+
+  const reconciledSeats = (squad.seats || []).map((seat) => {
+    const peerId = seat.peerId ? String(seat.peerId).toLowerCase() : null;
+    if (seat.state === 'retired' || seat.state === 'closed') {
+      return { ...seat, liveState: seat.state, livePeer: null, ownerMismatch: false, busy: false };
+    }
+    if (!peerId) {
+      return { ...seat, liveState: 'unbound', livePeer: null, ownerMismatch: false, busy: false };
+    }
+    if (!windowsInfo || discoveryFailed) {
+      return {
+        ...seat,
+        liveState: 'unknown',
+        livePeer: null,
+        ownerMismatch: false,
+        busy: false,
+        discoveryError: windowsInfo?.error || (!windowsInfo ? null : 'pi-comms unavailable'),
+      };
     }
 
-    squad.status = computeSquadStatus(squad.seats);
-    squad.updatedAt = now;
-    writeJsonAtomic(manifestPath, squad);
-    updateCharterFile(squad);
+    const live = peerById.get(peerId);
+    if (!live) {
+      return {
+        ...seat,
+        liveState: windowsInfo.brokerOnline ? 'missing' : 'unknown',
+        livePeer: null,
+        ownerMismatch: false,
+        busy: false,
+      };
+    }
 
-    const logLines = bound
-      .map((seat) =>
-        formatLogEntry({
-          timestamp: now,
-          who: 'Main',
-          text: `Bound seat "${seat.role}" (${seat.peerName}) to peer ${seat.peerId}.`,
-        })
-      )
-      .join('');
-    fs.appendFileSync(squad.log, logLines, 'utf8');
+    const activityKnown = live.busy !== undefined || Boolean(live.activity);
+    const busy = Boolean(live.busy || live.activity === 'working' || live.activity === 'busy');
+    if (live.status === 'online') {
+      if (live.ownership === 'orphan' || live.ownerAlive === false) {
+        return {
+          ...seat,
+          liveState: 'online_orphan',
+          livePeer: live,
+          ownerName: live.ownerName || null,
+          ownerMismatch: true,
+          busy,
+          activityKnown,
+        };
+      }
+      // Only treat as foreign-owned when we actually know callerId (without --caller-id, pi-comms marks all owned windows as "other").
+      const isForeign = Boolean(
+        callerId &&
+          (live.ownership === 'other' || (live.ownerId && live.ownerId !== callerId && live.ownership !== 'mine'))
+      );
+      if (isForeign) {
+        return {
+          ...seat,
+          liveState: 'online_other',
+          livePeer: live,
+          ownerName: live.ownerName || live.ownerId || 'another chat',
+          ownerMismatch: true,
+          busy,
+          activityKnown,
+        };
+      }
+      if (!callerId && live.ownership !== 'mine') {
+        return {
+          ...seat,
+          liveState: 'online_open',
+          livePeer: live,
+          ownerName: live.ownerName || null,
+          ownerMismatch: false,
+          busy,
+          activityKnown,
+        };
+      }
+      return {
+        ...seat,
+        liveState: 'online_mine',
+        livePeer: live,
+        ownerName: live.ownerName || null,
+        ownerMismatch: false,
+        busy,
+        activityKnown,
+      };
+    }
 
-    return { squad, seat: bound[0], boundSeats: bound };
+    // pi-comms v0.6.1 emits status:"offline" + managed:true when a managed terminal is still running but disconnected.
+    if (live.status === 'disconnected' || (live.status === 'offline' && live.managed === true)) {
+      return { ...seat, liveState: 'disconnected', livePeer: live, ownerMismatch: false, busy: false, activityKnown: false };
+    }
+    return { ...seat, liveState: 'saved_offline', livePeer: live, ownerMismatch: false, busy: false, activityKnown: false };
   });
+
+  const activeBound = reconciledSeats.filter((s) => s.state !== 'retired' && s.state !== 'closed' && s.peerId);
+  const exceptions = [];
+  let onlineMine = 0;
+  let onlineOpen = 0;
+  let busyCount = 0;
+  for (const s of activeBound) {
+    if (s.liveState === 'online_mine') {
+      onlineMine += 1;
+      if (s.busy) {
+        busyCount += 1;
+        exceptions.push(`${s.role}: still working`);
+      }
+    } else if (s.liveState === 'online_open') {
+      onlineOpen += 1;
+      if (s.busy) {
+        busyCount += 1;
+        exceptions.push(`${s.role}: still working`);
+      }
+    } else if (s.liveState === 'online_other') {
+      exceptions.push(`${s.role}: owned by ${s.ownerName} (Take over needed)`);
+    } else if (s.liveState === 'online_orphan') {
+      exceptions.push(`${s.role}: open with no active boss (Take over needed)`);
+    } else if (s.liveState === 'saved_offline') {
+      if (s.state === 'active') exceptions.push(`${s.role}: closed (saved offline, wakeable)`);
+    } else if (s.liveState === 'disconnected') {
+      exceptions.push(`${s.role}: running but disconnected`);
+    } else if (s.liveState === 'missing') {
+      exceptions.push(`${s.role}: window record missing`);
+    } else if (s.liveState === 'unknown') {
+      exceptions.push(`${s.role}: live status unknown`);
+    }
+  }
+
+  let windowSummary;
+  if (squad.status === 'finished') {
+    windowSummary = 'Finished (archived read-only)';
+  } else if (squad.status === 'closeout_incomplete') {
+    const remaining = (squad.closeout?.seatDispositions || []).filter(isPendingCloseoutDisposition);
+    windowSummary = `Closeout incomplete — ${remaining.length} window(s) still need verified closure`;
+  } else if (activeBound.length === 0) {
+    const pending = reconciledSeats.filter((s) => s.state === 'pending').length;
+    windowSummary = pending > 0 ? `${pending} seat(s) waiting to open` : 'No active windows';
+  } else if (exceptions.length === 0 && onlineMine === activeBound.length) {
+    windowSummary = `All ${onlineMine} open, yours`;
+  } else if (exceptions.length === 0 && onlineMine + onlineOpen === activeBound.length) {
+    windowSummary = `All ${onlineMine + onlineOpen} open`;
+  } else if (exceptions.length === 0 && squad.status === 'parked') {
+    windowSummary = `Paused (${activeBound.length} saved offline)`;
+  } else {
+    windowSummary = exceptions.join(' · ');
+  }
+
+  const latestCp = squad.latestCheckpoint || null;
+  const workParts = [];
+  if (squad.status === 'finished') {
+    workParts.push(`Outcome: ${squad.closeout?.workOutcome || 'finished'}`);
+  } else if (latestCp) {
+    workParts.push(`Last checkpoint ${latestCp.checkpointId}: ${latestCp.summary || 'saved'}`);
+  } else if (squad.goal) {
+    workParts.push(`Goal: ${squad.goal}`);
+  } else {
+    workParts.push('No checkpoint or goal summary yet');
+  }
+  if (busyCount > 0) {
+    workParts.push(`${busyCount} seat(s) currently working (unconfirmed)`);
+  }
+
+  return {
+    seats: reconciledSeats,
+    windowSummary,
+    workSummary: workParts.join(' · '),
+    exceptions,
+    discoveryFailed,
+  };
 }
 
-export function bindSeat({ cwd = process.cwd(), squadName, role, peerId, kickoffMessageId }) {
-  return bindSeats({ cwd, squadName, bindings: [{ role, peerId, kickoffMessageId }] });
-}
-
-export function getSquadStatus({ cwd = process.cwd(), squadName }) {
+export function getSquadStatus({ cwd = process.cwd(), squadName, windowsInfo = null, callerId = null }) {
   const { squad } = loadSquadFile(cwd, squadName);
-  const seats = squad.seats.map((seat) => ({
+  const reconciled = reconcileSquadStatus({ squad, windowsInfo, callerId });
+  const seats = reconciled.seats.map((seat) => ({
     ...seat,
     kickoffText: renderKickoffMessage({
       squadName: squad.name,
@@ -565,6 +753,9 @@ export function getSquadStatus({ cwd = process.cwd(), squadName }) {
   }));
   return {
     squad: { ...squad, seats },
+    windowSummary: reconciled.windowSummary,
+    workSummary: reconciled.workSummary,
+    exceptions: reconciled.exceptions,
     filesExist: {
       charter: fs.existsSync(squad.charter),
       log: fs.existsSync(squad.log),
@@ -573,7 +764,7 @@ export function getSquadStatus({ cwd = process.cwd(), squadName }) {
   };
 }
 
-export function listSquads({ cwd = process.cwd(), all = false } = {}) {
+export function listSquads({ cwd = process.cwd(), all = false, env = process.env } = {}) {
   const squads = [];
 
   function collectFromSquadsDir(squadsDir) {
@@ -585,13 +776,25 @@ export function listSquads({ cwd = process.cwd(), all = false } = {}) {
       try {
         const squad = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
         squads.push({
+          missionId: squad.missionId || null,
           name: squad.name,
           status: squad.status,
           workspace: squad.workspace,
+          projectKey: squad.projectKey || null,
+          area: squad.area || 'general',
           squadDir: squad.squadDir,
           activeSeats: squad.seats.filter((s) => s.state === 'active').length,
           parkedSeats: squad.seats.filter((s) => s.state === 'parked').length,
           totalSeats: squad.seats.length,
+          latestCheckpoint: squad.latestCheckpoint || null,
+          closeout: squad.closeout
+            ? {
+                closeoutId: squad.closeout.closeoutId,
+                workOutcome: squad.closeout.workOutcome,
+                closureState: squad.closeout.closureState,
+                sealedAt: squad.closeout.sealedAt,
+              }
+            : null,
           updatedAt: squad.updatedAt || squad.createdAt,
         });
       } catch {
@@ -601,7 +804,7 @@ export function listSquads({ cwd = process.cwd(), all = false } = {}) {
   }
 
   if (all) {
-    const workspacesRoot = path.join(getSquadsHome(), 'workspaces');
+    const workspacesRoot = path.join(getSquadsHome(env), 'workspaces');
     if (fs.existsSync(workspacesRoot)) {
       for (const wsEntry of fs.readdirSync(workspacesRoot, { withFileTypes: true })) {
         if (wsEntry.isDirectory()) {
@@ -610,45 +813,92 @@ export function listSquads({ cwd = process.cwd(), all = false } = {}) {
       }
     }
   } else {
-    collectFromSquadsDir(getWorkspaceSquadsDir(cwd));
+    collectFromSquadsDir(getWorkspaceSquadsDir(cwd, env));
   }
 
   return squads.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function parkSquad({ cwd = process.cwd(), squadName, note = '' }) {
-  const squadDir = getSquadDir(cwd, squadName);
+export function parkSquad({ cwd = process.cwd(), squadName, note = '', planOnly = false, env = process.env }) {
+  const squadDir = getSquadDir(cwd, squadName, env);
   return withSquadLock(squadDir, () => {
     const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    assertSquadNotFinished(squad, 'park');
     const now = new Date().toISOString();
 
     const newlyParked = [];
+    const skippedSharedSeats = [];
+
+    if (planOnly) {
+      const seatsToStop = [];
+      for (const seat of squad.seats) {
+        const needsStop =
+          seat.peerId &&
+          (seat.state === 'active' ||
+            (seat.state === 'parked' &&
+              (seat.windowDisposition === 'stop_failed' || seat.windowDisposition === 'unknown' || seat.windowDisposition === 'pending_stop')));
+        if (needsStop) {
+          const conflict = findConflictingPeerClaim(seat.peerId, squadDir, seat.role, env);
+          if (conflict) {
+            skippedSharedSeats.push({ role: seat.role, peerId: seat.peerId, sharedWith: conflict });
+          } else {
+            seatsToStop.push({
+              role: seat.role,
+              peerName: seat.peerName,
+              peerId: seat.peerId,
+              runtime: seat.runtime,
+            });
+          }
+        }
+      }
+      return { planOnly: true, squad, seatsToStop, skippedSharedSeats };
+    }
+
     for (const seat of squad.seats) {
       if (seat.state === 'active') {
-        seat.state = 'parked';
-        seat.parkedAt = now;
         if (seat.peerId) {
+          const conflict = findConflictingPeerClaim(seat.peerId, squadDir, seat.role, env);
+          if (conflict) {
+            skippedSharedSeats.push({ role: seat.role, peerId: seat.peerId, sharedWith: conflict });
+            continue;
+          }
+          seat.state = 'parked';
+          seat.windowDisposition = 'pending_stop';
+          seat.parkedAt = now;
           newlyParked.push({
             role: seat.role,
             peerName: seat.peerName,
             peerId: seat.peerId,
             runtime: seat.runtime,
           });
+        } else {
+          seat.state = 'parked';
+          seat.parkedAt = now;
         }
       }
     }
 
-    const parkedSeats = squad.seats
-      .filter((s) => s.state === 'parked' && s.peerId)
-      .map((s) => ({
-        role: s.role,
-        peerName: s.peerName,
-        peerId: s.peerId,
-        runtime: s.runtime,
-      }));
+    const parkedSeats = [];
+    for (const s of squad.seats) {
+      if (s.state === 'parked' && s.peerId) {
+        const conflict = findConflictingPeerClaim(s.peerId, squadDir, s.role, env);
+        if (conflict) {
+          if (!skippedSharedSeats.some((sk) => sk.role === s.role)) {
+            skippedSharedSeats.push({ role: s.role, peerId: s.peerId, sharedWith: conflict });
+          }
+        } else {
+          parkedSeats.push({
+            role: s.role,
+            peerName: s.peerName,
+            peerId: s.peerId,
+            runtime: s.runtime,
+          });
+        }
+      }
+    }
 
     const alreadyParked = newlyParked.length === 0 && parkedSeats.length > 0;
-    squad.status = computeSquadStatus(squad.seats);
+    squad.status = computeSquadStatus(squad.seats, squad);
     if (squad.status === 'parked') {
       squad.parkedAt = now;
     }
@@ -662,7 +912,7 @@ export function parkSquad({ cwd = process.cwd(), squadName, note = '' }) {
         formatLogEntry({
           timestamp: now,
           who: 'Main',
-          text: `Parked squad "${squadName}" (${parkedSeats.length} bound seat(s)).${note ? ` Note: ${note}` : ''}`,
+          text: `Parked squad "${squadName}" (${parkedSeats.length} bound seat(s) to stop${skippedSharedSeats.length ? `, ${skippedSharedSeats.length} shared seat(s) left running` : ''}).${note ? ` Note: ${note}` : ''}`,
         }),
         'utf8'
       );
@@ -672,23 +922,37 @@ export function parkSquad({ cwd = process.cwd(), squadName, note = '' }) {
       squad,
       seatsToStop: parkedSeats,
       newlyParkedSeats: newlyParked,
+      skippedSharedSeats,
       alreadyParked,
     };
   });
 }
 
-export function regroupSquad({ cwd = process.cwd(), squadName, focus = '' }) {
-  const squadDir = getSquadDir(cwd, squadName);
+export function regroupSquad({ cwd = process.cwd(), squadName, focus = '', planOnly = false, env = process.env }) {
+  const squadDir = getSquadDir(cwd, squadName, env);
   return withSquadLock(squadDir, () => {
     const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    assertSquadNotFinished(squad, 'regroup');
     const now = new Date().toISOString();
 
     const seatsToWake = [];
     const pendingSeats = [];
+    const latestCheckpointPath = squad.latestCheckpoint?.filePath || null;
 
     for (const seat of squad.seats) {
-      if ((seat.state === 'parked' || seat.state === 'active') && seat.peerId) {
-        seat.state = 'active';
+      const shouldInclude = planOnly
+        ? Boolean(
+            seat.peerId &&
+              (seat.state === 'parked' ||
+                (seat.state === 'active' &&
+                  (seat.windowDisposition === 'wake_failed' || seat.windowDisposition === 'unknown' || seat.windowDisposition === 'pending_wake')))
+          )
+        : Boolean((seat.state === 'parked' || seat.state === 'active') && seat.peerId);
+      if (shouldInclude) {
+        if (!planOnly) {
+          seat.state = 'active';
+          seat.windowDisposition = 'pending_wake';
+        }
         seatsToWake.push({
           role: seat.role,
           expert: seat.expert,
@@ -698,14 +962,16 @@ export function regroupSquad({ cwd = process.cwd(), squadName, focus = '' }) {
           cwd: seat.cwd,
           ...(seat.model ? { model: seat.model } : {}),
           briefPath: seat.briefPath,
+          frozenBriefPath: seat.frozenBriefPath || seat.briefPath,
           reminderText: renderRegroupMessage({
             squadName,
             seat,
             charterPath: squad.charter,
             focus,
+            latestCheckpointPath,
           }),
         });
-      } else if (seat.state === 'pending' || (!seat.peerId && seat.state !== 'retired')) {
+      } else if (seat.state === 'pending' || (!seat.peerId && seat.state !== 'retired' && seat.state !== 'closed')) {
         pendingSeats.push({
           role: seat.role,
           expert: seat.expert,
@@ -714,6 +980,7 @@ export function regroupSquad({ cwd = process.cwd(), squadName, focus = '' }) {
           cwd: seat.cwd,
           ...(seat.model ? { model: seat.model } : {}),
           briefPath: seat.briefPath,
+          frozenBriefPath: seat.frozenBriefPath || seat.briefPath,
           kickoffText: renderKickoffMessage({
             squadName,
             seat,
@@ -725,7 +992,11 @@ export function regroupSquad({ cwd = process.cwd(), squadName, focus = '' }) {
       }
     }
 
-    squad.status = computeSquadStatus(squad.seats);
+    if (planOnly) {
+      return { planOnly: true, squad, seatsToWake, pendingSeats };
+    }
+
+    squad.status = computeSquadStatus(squad.seats, squad);
     if (seatsToWake.length > 0) {
       squad.regroupedAt = now;
     }
@@ -749,10 +1020,687 @@ export function regroupSquad({ cwd = process.cwd(), squadName, focus = '' }) {
   });
 }
 
-export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtime, model }) {
-  const squadDir = getSquadDir(cwd, squadName);
+/**
+ * Receipt-verified confirmation for Park or Regroup (so seat state reflects
+ * observed window stop/wake results, never optimistic plans).
+ */
+export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, receipts = [], env = process.env }) {
+  if (operation !== 'park' && operation !== 'regroup') {
+    throw new Error(`Invalid receipt operation "${operation}". Expected "park" or "regroup".`);
+  }
+  const squadDir = getSquadDir(cwd, squadName, env);
   return withSquadLock(squadDir, () => {
     const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    assertSquadNotFinished(squad, 'record receipts');
+    const now = new Date().toISOString();
+    const updated = [];
+    const remaining = [];
+
+    for (const r of receipts) {
+      const seat = squad.seats.find(
+        (s) => (r.role && s.role === r.role) || (r.peerId && s.peerId === String(r.peerId).toLowerCase())
+      );
+      if (!seat) continue;
+      const outcome = String(r.outcome || '').trim().toLowerCase();
+      if (operation === 'park') {
+        if (outcome === 'closed' || outcome === 'already_closed') {
+          seat.state = 'parked';
+          seat.windowDisposition = outcome;
+          seat.parkedAt = now;
+          delete seat.lastReceiptError;
+        } else {
+          seat.state = 'active';
+          seat.windowDisposition = outcome === 'unknown' ? 'unknown' : 'stop_failed';
+          if (r.error) seat.lastReceiptError = String(r.error);
+          remaining.push({ role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime, error: seat.lastReceiptError || null });
+        }
+      } else {
+        if (outcome === 'woken' || outcome === 'online') {
+          seat.state = 'active';
+          seat.windowDisposition = 'online';
+          delete seat.lastReceiptError;
+        } else {
+          seat.state = 'parked';
+          seat.windowDisposition = outcome === 'unknown' ? 'unknown' : 'wake_failed';
+          if (r.error) seat.lastReceiptError = String(r.error);
+          remaining.push({ role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime, error: seat.lastReceiptError || null });
+        }
+      }
+      updated.push({ role: seat.role, state: seat.state, windowDisposition: seat.windowDisposition });
+    }
+
+    squad.status = computeSquadStatus(squad.seats, squad);
+    squad.updatedAt = now;
+    writeJsonAtomic(manifestPath, squad);
+    updateCharterFile(squad);
+
+    return { squad, operation, updated, remaining, complete: remaining.length === 0 };
+  });
+}
+
+/**
+ * Mid-life Checkpoint (explicitly separate from Finish):
+ * - Saves progress, exact checkout/commit evidence (with dirty flag), and deliberate loose ends.
+ * - NEVER closes windows or shows a close-windows menu; always returns `nextAction: "continue"`.
+ * - Produces a clean, bias-free `replacementBriefText` usable to brief a replacement specialist
+ *   or an independent fresh reviewer without dragging in predecessor chat history.
+ */
+export function createCheckpoint({
+  cwd = process.cwd(),
+  squadName,
+  summary = '',
+  completed = [],
+  inProgress = [],
+  openQuestions = [],
+  looseEnds = [],
+  approvedLessons = [],
+  author = 'Main',
+  env = process.env,
+}) {
+  const squadDir = getSquadDir(cwd, squadName, env);
+  return withSquadLock(squadDir, () => {
+    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    assertSquadNotFinished(squad, 'checkpoint');
+
+    const now = new Date().toISOString();
+    const missionId = squad.missionId || squad.name;
+    const checkoutEvidence = captureCheckoutEvidence(squad.workspace);
+    const checkpointsDir = path.join(squadDir, 'checkpoints');
+    fs.mkdirSync(checkpointsDir, { recursive: true });
+
+    const nextSeq = (Array.isArray(squad.checkpoints) ? squad.checkpoints.length : 0) + 1;
+    const checkpointId = `CP-${String(nextSeq).padStart(3, '0')}`;
+    const filePath = path.join(checkpointsDir, `${checkpointId}.md`);
+
+    const memorySource = {
+      type: 'checkpoint',
+      squadName: squad.name,
+      missionId,
+      checkpointId,
+      checkoutEvidence,
+      recordedAt: now,
+    };
+
+    const normalizedLooseEnds = looseEnds.map((item) =>
+      typeof item === 'string' ? { text: item, area: squad.area || 'general' } : { area: squad.area || 'general', ...item }
+    );
+    const looseEndResult = recordLooseEnds({
+      cwd: squad.workspace,
+      items: normalizedLooseEnds,
+      source: memorySource,
+      env,
+    });
+
+    const normalizedLessons = approvedLessons.map((item) =>
+      typeof item === 'string' ? { text: item, area: squad.area || 'general' } : { area: squad.area || 'general', ...item }
+    );
+    const lessonResult = recordLessons({
+      cwd: squad.workspace,
+      items: normalizedLessons,
+      source: memorySource,
+      env,
+    });
+
+    const syncedLooseEnds = [...looseEndResult.recorded, ...looseEndResult.updated];
+    const checkpoint = {
+      checkpointId,
+      missionId,
+      squadName: squad.name,
+      workspace: squad.workspace,
+      createdAt: now,
+      author,
+      filePath,
+      checkoutEvidence,
+      summary: String(summary || '').trim(),
+      completed: completed.map((x) => String(x).trim()).filter(Boolean),
+      inProgress: inProgress.map((x) => String(x).trim()).filter(Boolean),
+      openQuestions: openQuestions.map((x) => String(x).trim()).filter(Boolean),
+      looseEnds: syncedLooseEnds.map((l) => ({
+        id: l.id,
+        text: l.text,
+        area: l.area,
+        owner: l.owner,
+        ...(l.clearingCondition ? { clearingCondition: l.clearingCondition } : {}),
+      })),
+      lessonIds: lessonResult.recorded.map((l) => l.id),
+    };
+
+    fs.writeFileSync(filePath, renderCheckpointMarkdown(checkpoint), 'utf8');
+
+    squad.checkpoints = Array.isArray(squad.checkpoints) ? squad.checkpoints : [];
+    squad.checkpoints.push({
+      checkpointId,
+      createdAt: now,
+      summary: checkpoint.summary,
+      filePath,
+      commit: checkoutEvidence.commit,
+      dirty: checkoutEvidence.dirty,
+    });
+    squad.latestCheckpoint = {
+      checkpointId,
+      createdAt: now,
+      summary: checkpoint.summary,
+      openQuestions: checkpoint.openQuestions,
+      filePath,
+      checkoutEvidence,
+    };
+    squad.updatedAt = now;
+    writeJsonAtomic(manifestPath, squad);
+
+    fs.appendFileSync(
+      squad.log,
+      formatLogEntry({
+        timestamp: now,
+        who: author,
+        text: `Checkpoint ${checkpointId} saved (${syncedLooseEnds.length} loose end(s) tracked, windows kept open).${checkpoint.summary ? ` ${checkpoint.summary}` : ''}`,
+      }),
+      'utf8'
+    );
+
+    const replacementBriefText = renderReplacementBrief({
+      squadName: squad.name,
+      checkpoint,
+      charterPath: squad.charter,
+      logPath: squad.log,
+      artifactsDir: squad.artifactsDir,
+    });
+
+    return {
+      squad,
+      checkpoint,
+      nextAction: 'continue',
+      looseEndResult,
+      lessonResult,
+      replacementBriefText,
+    };
+  });
+}
+
+const RESOLVED_CLOSEOUT_DISPOSITIONS = new Set(['closed', 'already_closed', 'skipped_shared', 'skipped_foreign']);
+
+function isPendingCloseoutDisposition(d) {
+  return !RESOLVED_CLOSEOUT_DISPOSITIONS.has(d?.disposition);
+}
+
+/**
+ * Work-Aware Finish Preview (read-only):
+ * - Reconciles live windows against saved seats.
+ * - Flags busy seats, unconfirmed open seats, and foreign-owned seats right in the preview
+ *   so the Captain can Wait, Finish anyway (recording uncertainty), Pause instead, or Cancel.
+ * - Treats windows already closed by hand as cleanly closed (`alreadyClosedSeats`), never incomplete.
+ * - Excludes seats shared with any other non-retired squad (`skippedSharedSeats`).
+ */
+export function planFinish({
+  cwd = process.cwd(),
+  squadName,
+  windowsInfo = null,
+  callerId = null,
+  confirmedRoles = [],
+  env = process.env,
+}) {
+  const { squad, squadDir } = loadSquadFile(cwd, squadName);
+  const reconciled = reconcileSquadStatus({ squad, windowsInfo, callerId });
+  const confirmedSet = new Set(confirmedRoles.map((r) => String(r).trim()));
+
+  // If already closeout_incomplete, return exact remaining unresolved stops for clean retry!
+  if (squad.status === 'closeout_incomplete' && squad.closeout) {
+    const remainingStops = (squad.closeout.seatDispositions || [])
+      .filter(isPendingCloseoutDisposition)
+      .map((d) => {
+        const seat = reconciled.seats.find((s) => s.role === d.role);
+        return {
+          role: d.role,
+          peerName: d.peerName,
+          peerId: d.peerId,
+          runtime: d.runtime,
+          previousDisposition: d.disposition,
+          liveState: seat?.liveState || 'unknown',
+        };
+      });
+    return {
+      retryMode: true,
+      squad,
+      existingCloseout: squad.closeout,
+      remainingStops,
+      warnings: remainingStops.length
+        ? [`Closeout ${squad.closeout.closeoutId} is incomplete: ${remainingStops.length} window(s) still need verified closure.`]
+        : [],
+    };
+  }
+
+  const busySeats = [];
+  const unconfirmedSeats = [];
+  const foreignSeats = [];
+  const alreadyClosedSeats = [];
+  const seatsToStop = [];
+  const skippedSharedSeats = [];
+  const warnings = [];
+
+  for (const seat of reconciled.seats) {
+    if (seat.state === 'retired' || seat.state === 'closed' || !seat.peerId) continue;
+
+    const shared = findConflictingPeerClaim(seat.peerId, squadDir, seat.role, env);
+    if (shared) {
+      skippedSharedSeats.push({ role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime, sharedWith: shared });
+      warnings.push(`${seat.role} is shared with active/paused squad "${shared.squadName}" and will NOT be closed.`);
+      continue;
+    }
+
+    if (seat.liveState === 'saved_offline' || seat.liveState === 'missing') {
+      alreadyClosedSeats.push({
+        role: seat.role,
+        peerName: seat.peerName,
+        peerId: seat.peerId,
+        runtime: seat.runtime,
+        liveState: seat.liveState,
+      });
+      continue;
+    }
+
+    if (seat.liveState === 'online_other' || seat.liveState === 'online_orphan') {
+      foreignSeats.push({
+        role: seat.role,
+        peerName: seat.peerName,
+        peerId: seat.peerId,
+        runtime: seat.runtime,
+        ownerName: seat.ownerName || 'another chat',
+      });
+      warnings.push(
+        `${seat.role} is open under ${seat.ownerName || 'no active boss'} — Take over first if you want this chat to close it.`
+      );
+      continue;
+    }
+
+    // Open under this chat, unscoped open, disconnected, or unknown -> candidate to stop (and check work status!)
+    if (seat.busy) {
+      busySeats.push({ role: seat.role, peerName: seat.peerName, peerId: seat.peerId });
+      warnings.push(`${seat.role} is still working — closing now may discard live changes.`);
+    } else if (seat.liveState === 'disconnected') {
+      warnings.push(`${seat.role} is still running (disconnected from broker) — attempting stop.`);
+    } else if ((seat.liveState === 'online_mine' || seat.liveState === 'online_open') && !confirmedSet.has(seat.role)) {
+      unconfirmedSeats.push({ role: seat.role, peerName: seat.peerName, peerId: seat.peerId });
+      warnings.push(
+        seat.activityKnown === false
+          ? `${seat.role} is open with no final handback confirmed (live busy status is not reported by windows list).`
+          : `${seat.role} is open with no final handback confirmed (current work status unknown).`
+      );
+    } else if (seat.liveState === 'unknown') {
+      warnings.push(`${seat.role}: live window state could not be checked (unknown).`);
+    }
+
+    seatsToStop.push({
+      role: seat.role,
+      peerName: seat.peerName,
+      peerId: seat.peerId,
+      runtime: seat.runtime,
+      liveState: seat.liveState,
+      busy: seat.busy,
+    });
+  }
+
+  return {
+    retryMode: false,
+    squad,
+    checkoutEvidence: captureCheckoutEvidence(squad.workspace),
+    workSummary: reconciled.workSummary,
+    windowSummary: reconciled.windowSummary,
+    busySeats,
+    unconfirmedSeats,
+    foreignSeats,
+    alreadyClosedSeats,
+    skippedSharedSeats,
+    seatsToStop,
+    warnings,
+    choices: ['Finish', ...(busySeats.length || unconfirmedSeats.length ? ['Wait for handback'] : []), 'Pause instead', 'Cancel'],
+  };
+}
+
+/**
+ * Seal the factual Closeout record & sync deliberate loose ends (and opt-in approved lessons)
+ * into Part 5 BEFORE closing any windows.
+ * - Idempotent on retry: if squad is already `closeout_incomplete`, returns existing closeout
+ *   and ONLY the remaining unresolved stop targets without duplicating wrap-up or loose ends!
+ * - Separates `workOutcome` (met | partial | unverified) from `closureState` (complete | incomplete).
+ */
+export function beginFinish({
+  cwd = process.cwd(),
+  squadName,
+  workOutcome = 'met',
+  summary = '',
+  changes = [],
+  looseEnds = [],
+  approvedLessons = [],
+  acceptedUncertainty = '',
+  windowsInfo = null,
+  callerId = null,
+  env = process.env,
+}) {
+  const validOutcomes = new Set(['met', 'partial', 'unverified']);
+  if (!validOutcomes.has(workOutcome)) {
+    throw new Error(`Invalid work outcome "${workOutcome}". Expected "met", "partial", or "unverified".`);
+  }
+
+  const squadDir = getSquadDir(cwd, squadName, env);
+  return withSquadLock(squadDir, () => {
+    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    if (squad.status === 'finished' || squad.closeout?.closureState === 'complete') {
+      return {
+        squad,
+        closeout: squad.closeout,
+        alreadyFinished: true,
+        seatsToStop: [],
+        looseEndResult: { recorded: [], updated: [], skippedClosed: [] },
+        lessonResult: { recorded: [], skippedExisting: [] },
+      };
+    }
+
+    // Resuming an interrupted Finish: never duplicate the sealed wrap-up or loose ends,
+    // and re-verify peer claims/seat bindings so a retired/reclaimed UUID is never stopped by mistake!
+    if (squad.status === 'closeout_incomplete' && squad.closeout) {
+      const remainingStops = [];
+      let dispositionsChanged = false;
+      for (const d of squad.closeout.seatDispositions || []) {
+        if (!isPendingCloseoutDisposition(d)) continue;
+        const rawSeat = squad.seats.find((s) => s.role === d.role);
+        if (!rawSeat || rawSeat.state === 'retired' || rawSeat.peerId !== d.peerId) {
+          d.disposition = 'skipped_shared';
+          d.note = 'Seat retired or rebound before closeout retry — skipped';
+          dispositionsChanged = true;
+          continue;
+        }
+        const shared = findConflictingPeerClaim(d.peerId, squadDir, d.role, env);
+        if (shared) {
+          d.disposition = 'skipped_shared';
+          d.note = `Now claimed by squad "${shared.squadName}" — skipped on retry`;
+          dispositionsChanged = true;
+          continue;
+        }
+        remainingStops.push({ role: d.role, peerName: d.peerName, peerId: d.peerId, runtime: d.runtime });
+      }
+      if (dispositionsChanged) {
+        if (remainingStops.length === 0) {
+          squad.closeout.closureState = 'complete';
+          squad.finishedAt = new Date().toISOString();
+        }
+        squad.status = computeSquadStatus(squad.seats, squad);
+        squad.updatedAt = new Date().toISOString();
+        fs.writeFileSync(squad.closeout.filePath, renderCloseoutMarkdown(squad.closeout), 'utf8');
+        writeJsonAtomic(manifestPath, squad);
+        updateCharterFile(squad);
+      }
+      return {
+        squad,
+        closeout: squad.closeout,
+        resumedRetry: true,
+        seatsToStop: remainingStops,
+        looseEndResult: { recorded: [], updated: [], skippedClosed: [] },
+        lessonResult: { recorded: [], skippedExisting: [] },
+      };
+    }
+
+    const now = new Date().toISOString();
+    const missionId = squad.missionId || squad.name;
+    const closeoutId = `CO-${missionId.slice(0, 8).toUpperCase()}`;
+    const checkoutEvidence = captureCheckoutEvidence(squad.workspace);
+    const reconciled = reconcileSquadStatus({ squad, windowsInfo, callerId });
+
+    const seatsToStop = [];
+    const seatDispositions = [];
+
+    for (const seat of reconciled.seats) {
+      if (seat.state === 'retired' || seat.state === 'closed' || !seat.peerId) continue;
+
+      const shared = findConflictingPeerClaim(seat.peerId, squadDir, seat.role, env);
+      if (shared) {
+        seatDispositions.push({
+          role: seat.role,
+          peerName: seat.peerName,
+          peerId: seat.peerId,
+          runtime: seat.runtime,
+          disposition: 'skipped_shared',
+          note: `Shared with squad "${shared.squadName}"`,
+        });
+        continue;
+      }
+
+      if (seat.liveState === 'saved_offline' || seat.liveState === 'missing') {
+        seatDispositions.push({
+          role: seat.role,
+          peerName: seat.peerName,
+          peerId: seat.peerId,
+          runtime: seat.runtime,
+          disposition: 'already_closed',
+          ...(seat.liveState === 'missing' ? { note: 'Window record not found in live broker (treated as closed)' } : {}),
+        });
+        const rawSeat = squad.seats.find((s) => s.role === seat.role);
+        if (rawSeat) {
+          rawSeat.state = 'closed';
+          rawSeat.windowDisposition = 'already_closed';
+          rawSeat.closedAt = now;
+        }
+        continue;
+      }
+
+      if (seat.liveState === 'online_other' || seat.liveState === 'online_orphan') {
+        seatDispositions.push({
+          role: seat.role,
+          peerName: seat.peerName,
+          peerId: seat.peerId,
+          runtime: seat.runtime,
+          disposition: 'skipped_foreign',
+          note: `Open under ${seat.ownerName || 'no active boss'} — not closed by this chat`,
+        });
+        continue;
+      }
+
+      seatsToStop.push({
+        role: seat.role,
+        peerName: seat.peerName,
+        peerId: seat.peerId,
+        runtime: seat.runtime,
+      });
+      seatDispositions.push({
+        role: seat.role,
+        peerName: seat.peerName,
+        peerId: seat.peerId,
+        runtime: seat.runtime,
+        disposition: 'pending_stop',
+      });
+    }
+
+    const memorySource = {
+      type: 'finish',
+      squadName: squad.name,
+      missionId,
+      closeoutId,
+      checkoutEvidence,
+      recordedAt: now,
+    };
+
+    const normalizedLooseEnds = looseEnds.map((item) =>
+      typeof item === 'string' ? { text: item, area: squad.area || 'general' } : { area: squad.area || 'general', ...item }
+    );
+    const looseEndResult = recordLooseEnds({
+      cwd: squad.workspace,
+      items: normalizedLooseEnds,
+      source: memorySource,
+      env,
+    });
+
+    const normalizedLessons = approvedLessons.map((item) =>
+      typeof item === 'string' ? { text: item, area: squad.area || 'general' } : { area: squad.area || 'general', ...item }
+    );
+    const lessonResult = recordLessons({
+      cwd: squad.workspace,
+      items: normalizedLessons,
+      source: memorySource,
+      env,
+    });
+
+    const syncedLooseEnds = [...looseEndResult.recorded, ...looseEndResult.updated];
+    const closureState = seatsToStop.length === 0 ? 'complete' : 'incomplete';
+    const closeoutPath = path.join(squad.artifactsDir, 'CLOSEOUT.md');
+
+    const closeout = {
+      closeoutId,
+      missionId,
+      squadName: squad.name,
+      workspace: squad.workspace,
+      sealedAt: now,
+      filePath: closeoutPath,
+      workOutcome,
+      closureState,
+      checkoutEvidence,
+      summary: String(summary || '').trim(),
+      changes: changes.map((c) => String(c).trim()).filter(Boolean),
+      acceptedUncertainty: String(acceptedUncertainty || '').trim(),
+      looseEnds: syncedLooseEnds.map((l) => ({
+        id: l.id,
+        text: l.text,
+        area: l.area,
+        owner: l.owner,
+        ...(l.clearingCondition ? { clearingCondition: l.clearingCondition } : {}),
+      })),
+      looseEndIds: syncedLooseEnds.map((l) => l.id),
+      approvedLessons: lessonResult.recorded.map((l) => ({
+        id: l.id,
+        text: l.text,
+        when: l.when,
+        area: l.area,
+      })),
+      lessonIds: lessonResult.recorded.map((l) => l.id),
+      seatDispositions,
+      memorySynced: true,
+    };
+
+    fs.mkdirSync(squad.artifactsDir, { recursive: true });
+    fs.writeFileSync(closeoutPath, renderCloseoutMarkdown(closeout), 'utf8');
+
+    squad.closeout = closeout;
+    squad.status = computeSquadStatus(squad.seats, squad);
+    if (closureState === 'complete') {
+      squad.finishedAt = now;
+    }
+    squad.updatedAt = now;
+    writeJsonAtomic(manifestPath, squad);
+    updateCharterFile(squad);
+
+    fs.appendFileSync(
+      squad.log,
+      formatLogEntry({
+        timestamp: now,
+        who: 'Main',
+        text: `Sealed closeout ${closeoutId} (work=${workOutcome}, closure=${closureState}, ${seatsToStop.length} window(s) to stop, ${syncedLooseEnds.length} loose end(s) carried).`,
+      }),
+      'utf8'
+    );
+
+    return {
+      squad,
+      closeout,
+      resumedRetry: false,
+      alreadyFinished: false,
+      seatsToStop,
+      looseEndResult,
+      lessonResult,
+    };
+  });
+}
+
+/**
+ * Record verified per-window stop receipts after Finish attempts to close windows.
+ * Transitions to `finished` ONLY when every planned stop target has a verified closed receipt.
+ */
+export function recordFinishReceipts({ cwd = process.cwd(), squadName, receipts = [], env = process.env }) {
+  const squadDir = getSquadDir(cwd, squadName, env);
+  return withSquadLock(squadDir, () => {
+    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    if (!squad.closeout) {
+      throw new Error(`Squad "${squadName}" has no active closeout. Run "finish" first.`);
+    }
+    if (squad.status === 'finished' || squad.closeout.closureState === 'complete') {
+      return {
+        squad,
+        closeout: squad.closeout,
+        complete: true,
+        alreadyFinished: true,
+        remainingStops: [],
+      };
+    }
+    const now = new Date().toISOString();
+
+    for (const r of receipts) {
+      const disp = (squad.closeout.seatDispositions || []).find(
+        (d) => (r.role && d.role === r.role) || (r.peerId && d.peerId === String(r.peerId).toLowerCase())
+      );
+      if (!disp || !isPendingCloseoutDisposition(disp)) continue;
+      const outcome = String(r.outcome || '').trim().toLowerCase();
+      if (outcome === 'closed' || outcome === 'already_closed') {
+        disp.disposition = outcome;
+        delete disp.error;
+        disp.verifiedAt = now;
+        const rawSeat = squad.seats.find((s) => s.role === disp.role);
+        if (rawSeat && rawSeat.peerId === disp.peerId) {
+          rawSeat.state = 'closed';
+          rawSeat.windowDisposition = outcome;
+          rawSeat.closedAt = now;
+        }
+      } else {
+        disp.disposition = outcome === 'unknown' ? 'unknown' : 'stop_failed';
+        if (r.error) disp.error = String(r.error);
+        disp.verifiedAt = now;
+      }
+    }
+
+    const remainingStops = (squad.closeout.seatDispositions || [])
+      .filter(isPendingCloseoutDisposition)
+      .map((d) => ({
+        role: d.role,
+        peerName: d.peerName,
+        peerId: d.peerId,
+        runtime: d.runtime,
+        disposition: d.disposition,
+        error: d.error || null,
+      }));
+
+    squad.closeout.closureState = remainingStops.length === 0 ? 'complete' : 'incomplete';
+    squad.status = computeSquadStatus(squad.seats, squad);
+    if (squad.closeout.closureState === 'complete') {
+      squad.finishedAt = now;
+    }
+    squad.updatedAt = now;
+
+    fs.writeFileSync(squad.closeout.filePath, renderCloseoutMarkdown(squad.closeout), 'utf8');
+    writeJsonAtomic(manifestPath, squad);
+    updateCharterFile(squad);
+
+    fs.appendFileSync(
+      squad.log,
+      formatLogEntry({
+        timestamp: now,
+        who: 'Main',
+        text:
+          remainingStops.length === 0
+            ? `Finished squad "${squad.name}" — all planned windows verified closed.`
+            : `Closeout incomplete for squad "${squad.name}" — ${remainingStops.length} window(s) still require closure.`,
+      }),
+      'utf8'
+    );
+
+    return {
+      squad,
+      closeout: squad.closeout,
+      complete: remainingStops.length === 0,
+      remainingStops,
+    };
+  });
+}
+
+export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtime, model, env = process.env }) {
+  const squadDir = getSquadDir(cwd, squadName, env);
+  return withSquadLock(squadDir, () => {
+    const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    assertSquadNotFinished(squad, 'add a seat');
     const parsed = parseSeatInput(expertId);
     if (role && parsed.role && role !== parsed.role) {
       throw new Error(
@@ -778,7 +1726,8 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
     const resolvedRuntime = normalizeRuntime(runtime ?? expert.runtime, `seat "${resolvedRole}"`);
     const resolvedModel = model ?? expert.model;
     const peerName = `${squadName}.${resolvedRole}`;
-    const briefPath = path.join(squadDir, 'members', `${resolvedRole}.md`);
+    const notesPath = path.join(squadDir, 'members', `${resolvedRole}.md`);
+    const frozenBriefPath = path.join(squadDir, 'members', `${resolvedRole}.brief.md`);
     const now = new Date().toISOString();
 
     const seat = {
@@ -790,19 +1739,40 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
       peerName,
       peerId: null,
       cwd: squad.workspace,
-      briefPath,
+      briefPath: notesPath,
+      notesPath,
+      frozenBriefPath,
       kickoffMessageId: null,
       state: 'pending',
       addedAt: now,
     };
 
     fs.writeFileSync(
-      briefPath,
-      renderMemberBrief({
+      frozenBriefPath,
+      renderFrozenSeatBrief({
+        squadName,
+        missionId: squad.missionId || squad.name,
+        workspace: squad.workspace,
+        seat,
+        expert,
+        charterPath: squad.charter,
+        logPath: squad.log,
+        artifactsDir: squad.artifactsDir,
+        goal: squad.goal || '',
+        doneWhen: squad.doneWhen || '',
+        outOfBounds: squad.outOfBounds || '',
+        frozenAt: now,
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      notesPath,
+      renderMemberNotebook({
         squadName,
         workspace: squad.workspace,
         seat,
         expert,
+        frozenBriefPath,
         charterPath: squad.charter,
         logPath: squad.log,
         artifactsDir: squad.artifactsDir,
@@ -811,7 +1781,7 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
     );
 
     squad.seats.push(seat);
-    squad.status = computeSquadStatus(squad.seats);
+    squad.status = computeSquadStatus(squad.seats, squad);
     squad.updatedAt = now;
     writeJsonAtomic(manifestPath, squad);
     updateCharterFile(squad);
@@ -826,6 +1796,25 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
       'utf8'
     );
 
+    const kickoffText = squad.latestCheckpoint
+      ? renderReplacementBrief({
+          squadName,
+          role: seat.role,
+          expertId: seat.expert,
+          seat,
+          checkpoint: squad.latestCheckpoint,
+          charterPath: squad.charter,
+          logPath: squad.log,
+          artifactsDir: squad.artifactsDir,
+        })
+      : renderKickoffMessage({
+          squadName,
+          seat,
+          charterPath: squad.charter,
+          logPath: squad.log,
+          artifactsDir: squad.artifactsDir,
+        });
+
     const spawnSpec = {
       role: seat.role,
       expert: seat.expert,
@@ -834,56 +1823,27 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
       cwd: seat.cwd,
       ...(seat.model ? { model: seat.model } : {}),
       briefPath: seat.briefPath,
-      kickoffText: renderKickoffMessage({
-        squadName,
-        seat,
-        charterPath: squad.charter,
-        logPath: squad.log,
-        artifactsDir: squad.artifactsDir,
-      }),
+      notesPath: seat.notesPath,
+      frozenBriefPath: seat.frozenBriefPath,
+      kickoffText,
     };
 
     return { squad, seat, spawnSpec };
   });
 }
 
-function isPeerHeldByOtherLiveSeat(peerId, currentSquadDir, currentRole) {
-  const workspacesRoot = path.join(getSquadsHome(), 'workspaces');
-  if (!fs.existsSync(workspacesRoot)) return false;
-  for (const wsEntry of fs.readdirSync(workspacesRoot, { withFileTypes: true })) {
-    if (!wsEntry.isDirectory()) continue;
-    const squadsDir = path.join(workspacesRoot, wsEntry.name, 'squads');
-    if (!fs.existsSync(squadsDir)) continue;
-    for (const sqEntry of fs.readdirSync(squadsDir, { withFileTypes: true })) {
-      if (!sqEntry.isDirectory()) continue;
-      const candidateDir = path.join(squadsDir, sqEntry.name);
-      const manifestPath = squadJsonPath(candidateDir);
-      if (!fs.existsSync(manifestPath)) continue;
-      try {
-        const other = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-        for (const s of other.seats || []) {
-          if (candidateDir === currentSquadDir && s.role === currentRole) continue;
-          if (s.state !== 'retired' && s.peerId === peerId) return true;
-        }
-      } catch {
-        // ignore unreadable manifests
-      }
-    }
-  }
-  return false;
-}
-
-export function retireSeat({ cwd = process.cwd(), squadName, role, reason = '' }) {
+export function retireSeat({ cwd = process.cwd(), squadName, role, reason = '', env = process.env }) {
   validateSlug(role, 'role');
-  const squadDir = getSquadDir(cwd, squadName);
+  const squadDir = getSquadDir(cwd, squadName, env);
   return withSquadLock(squadDir, () => {
     const { squad, manifestPath } = loadSquadFile(cwd, squadName);
+    assertSquadNotFinished(squad, 'retire a seat');
     const seat = squad.seats.find((s) => s.role === role);
     if (!seat) {
       throw new Error(`Role "${role}" not found in squad "${squadName}".`);
     }
 
-    const reusedByLiveSeat = seat.peerId ? isPeerHeldByOtherLiveSeat(seat.peerId, squadDir, role) : false;
+    const reusedByLiveSeat = seat.peerId ? Boolean(findConflictingPeerClaim(seat.peerId, squadDir, role, env)) : false;
     const stopTarget =
       seat.peerId && !reusedByLiveSeat
         ? { role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime }
@@ -898,7 +1858,7 @@ export function retireSeat({ cwd = process.cwd(), squadName, role, reason = '' }
     seat.retiredAt = now;
     if (reason) seat.retiredReason = reason;
 
-    squad.status = computeSquadStatus(squad.seats);
+    squad.status = computeSquadStatus(squad.seats, squad);
     squad.updatedAt = now;
     writeJsonAtomic(manifestPath, squad);
     updateCharterFile(squad);
@@ -922,13 +1882,14 @@ export function retireSeat({ cwd = process.cwd(), squadName, role, reason = '' }
   });
 }
 
-export function appendSquadLog({ cwd = process.cwd(), squadName, who = 'Main', text }) {
+export function appendSquadLog({ cwd = process.cwd(), squadName, who = 'Main', text, env = process.env }) {
   if (!text || !String(text).trim()) {
     throw new Error('Missing required --text for log entry.');
   }
-  const squadDir = getSquadDir(cwd, squadName);
+  const squadDir = getSquadDir(cwd, squadName, env);
   return withSquadLock(squadDir, () => {
     const { squad } = loadSquadFile(cwd, squadName);
+    assertSquadNotFinished(squad, 'append to log');
     const entry = formatLogEntry({ who, text });
     fs.appendFileSync(squad.log, entry, 'utf8');
     return { logPath: squad.log, entry: entry.trim() };

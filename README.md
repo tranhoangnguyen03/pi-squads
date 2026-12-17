@@ -10,11 +10,16 @@ Your single Captain's front door for assembling, viewing, parking, regrouping, t
 - **Full mixed-runtime teams:** Lead a mixed Pi + Antigravity squad from either Pi or Antigravity via `comms_windows` — no single-runtime limits.
 - **Private by default (`~/.pi-squads/`):** Never drops hidden files into your Git repo or cloud-synced folders (SharePoint, Dropbox, OneDrive).
 - **Composable experts:** Six built-in specialists (`backend-engineer`, `frontend-engineer`, `product-designer`, `devops-engineer`, `security-reviewer`, `product-marketer`), three ready-made presets (`backend-ship`, `product-design`, `gtm-launch`), and one-command custom experts (`pi-squads create-expert`).
-- **Ownership-split shared memory:**
-  - `CHARTER.md` — only **Main** updates it (shared goal, agreed decisions, roster, links)
-  - `members/<role>.md` — each expert owns only their own role & running notes
+- **Ownership-split shared memory & per-project continuity (`v0.2a`):**
+  - `CHARTER.md` — only **Main** updates it (shared goal, mission metadata, agreed decisions, roster, links)
+  - `members/<role>.brief.md` (frozen resolved role contract) + `members/<role>.md` (each expert's writable running notebook)
   - `log.md` — append-only dated bulletin board
-  - `artifacts/` — shared deliverables folder
+  - `checkpoints/` + `artifacts/` — dated `CP-*.md` milestones, `CLOSEOUT.md` mission wrap-ups, and shared deliverables
+  - `~/.pi-squads/projects/<projectKey>/memory/` — private per-project memory of **Open Loose Ends** (permanent IDs, never silently resurrected once closed) and opt-in **Approved Lessons**; shared across linked Git worktrees of the same repo while keeping each squad tied to its exact checkout folder.
+- **Work-aware continuity & safe lifecycle:**
+  - **Checkpoint** (`pi-squads checkpoint`) saves mid-mission progress, branch/commit/dirty state, and deliberate loose ends while keeping windows open — and feeds replacement or independent reviewer briefs automatically.
+  - **Work-aware Finish** (`pi-squads finish --preview` → `finish` → `finish-confirm`) checks busy, foreign, or shared windows first, seals `CLOSEOUT.md` and project memory before stopping windows, safely retries partial closures (`closeout_incomplete`) without duplicating records, and archives finished missions read-only.
+  - **Unified Work + Window truth:** `status`, `finish --preview`, and Captain's View share one reconciler separating work state from real live window state.
 - **Ownership implies approval:** `pi-squads` manages files, briefs, and the Captain's View; your live Main session calls `comms_windows` directly so spawning, taking over, and `/clear` carry-over automatically keep chat approval intact (while respecting explicit revokes).
 
 ## Installation
@@ -82,10 +87,21 @@ pi-comms cleanup
 pi-comms cleanup --mode close_orphans
 
 # Squad lifecycle (run by Main alongside pi-comms comms_windows)
-pi-squads prepare checkout backend:backend-engineer designer:product-designer --goal "Redesign checkout flow" --json
+pi-squads prepare checkout backend:backend-engineer designer:product-designer --goal "Redesign checkout flow" --area checkout --json
 pi-squads bind checkout backend=<uuid1> designer=<uuid2> --json
+pi-squads status checkout --json
+pi-squads checkpoint checkout --summary "Payment API audited; UI copy next" --loose-end "Add retry backoff for 429s" --json
 pi-squads park checkout --note "API audit complete" --json
 pi-squads regroup checkout --focus "Build promo-code endpoint" --json
+pi-squads finish checkout --preview --json
+pi-squads finish checkout --summary "Checkout shipped" --outcome met --loose-end "Remove legacy flag after rollout" --json
+pi-squads finish-confirm checkout backend=closed designer=closed --json
+
+# Per-project memory (open loose ends & approved lessons)
+pi-squads memory show
+pi-squads memory resolve LE-001 --status done --note "Merged in PR #42"
+pi-squads memory lesson "Always test webhook retries with idempotency keys" --area checkout
+pi-squads memory projects
 ```
 
 ## Documentation

@@ -38,59 +38,66 @@ Always pass `--cwd "<target-workspace>"` if your shell's working directory diffe
 - Or inspect structured lists: `pi-squads experts --json`, `pi-squads formations --json`, `pi-squads guide --json`.
 - Create a custom expert: `pi-squads create-expert <id> --title "<Title>" --runtime <pi|agy> --summary "<Summary>" --json`.
 
-### 2. Assemble a squad
-1. Prepare the squad files and launch plan (`--dry-run` previews without writing):
+### 2. Assemble a squad (no double "go")
+1. Prepare the squad files, frozen briefs (`members/<role>.brief.md`), personal notebooks (`members/<role>.md`), and automatic **Per-Project Memory** lookup (`memoryBrief`):
    ```sh
-   pi-squads prepare <squad> <expert...> [--formation <name>] [--goal "<goal>"] [--runtime <pi|agy | role=pi|agy>] --cwd "<workspace>" --json
+   pi-squads prepare <squad> <expert...> [--formation <name>] [--goal "<goal>"] [--done-when "<criteria>"] [--out-of-bounds "<exclusions>"] [--area <slug>] [--runtime <pi|agy | role=pi|agy>] --cwd "<workspace>" --json
    ```
+   - **Explicit launch rule:** If the user gave an explicit, unambiguous launch order, show the short starting summary (including any relevant open loose ends or lessons from `memoryBrief`) and launch immediately—do **not** make them say "go" twice.
+   - **Pause and ask ONLY when something changes the call:** unclear goal/crew, window conflict, or a past loose end from `memoryBrief` that materially affects today's scope. Permission to assemble is not permission to invent a goal or start edits without one.
 2. For each entry in `spawnSpecs`, spawn the window via `comms_windows` (**include `model` only when `spec.model` is present**):
    ```js
    comms_windows({ action: "spawn", runtime: spec.runtime, name: spec.peerName, cwd: spec.cwd /*, model: spec.model */ })
    ```
-3. Record all exact returned `peer.id` UUIDs in one batch call:
+3. Record all exact returned `peer.id` UUIDs in one batch call (cross-checkout duplicate claims are blocked automatically across active and paused squads):
    ```sh
    pi-squads bind <squad> <role1>=<uuid1> <role2>=<uuid2> --cwd "<workspace>" --json
    ```
-4. Brief each bound seat using its `kickoffText` (`subject` is required on new exchanges):
+4. Brief each bound seat using its `kickoffText` (`subject` is required on new exchanges), then report exceptions first (*"3 briefed, 2 ready — Designer hasn't replied yet"*):
    - Async: `comms_message({ to: "<peerId>", subject: "Squad <squad> kickoff", text: "<kickoffText>" })`
-   - Or collect 1-line readiness acks in parallel:
-     ```js
-     comms_ask({
-       requests: [{ to: "<peerId>", subject: "Squad <squad> kickoff", text: "<kickoffText>" }],
-       timeoutSeconds: 60
-     })
-     ```
+   - Or collect 1-line readiness acks in parallel via `comms_ask`.
 
-### 3. Status
-1. Run `pi-squads status <squad> --cwd "<workspace>" --json` (also returns `kickoffText` per seat).
-2. Reconcile each saved `peerId` against `comms_peers` and `comms_windows({ action: "list" })`.
+### 3. Status (Work Status ≠ Window Status)
+1. Run `pi-squads status <squad> --caller-id <your-session-id> --cwd "<workspace>" --json` (get `<your-session-id>` from `comms_status`) — automatically reconciles saved seats against live `pi-comms` windows and returns both `workSummary` and `windowSummary` (plus `exceptions`).
+2. Lead with work progress and exceptions first (*"All 3 open, yours"* when healthy). If a seat is owned by another Main, offer confirmed **Take over**.
 
-### 4. Park (end of session)
-1. Update `CHARTER.md` with agreed decisions, progress, and open items.
-2. Run `pi-squads park <squad> --note "<summary>" --cwd "<workspace>" --json`.
-3. Stop each seat in `seatsToStop` by exact `peerId` (auto-detects Pi vs Antigravity; `PEER_NOT_FOUND` means already closed):
-   ```js
-   comms_windows({ action: "stop", target: "<peerId>" })
+### 4. Checkpoint (long-running teams & bias-free replacement/reviewer briefs)
+1. Save progress, exact checkout/commit evidence, deliberate loose ends, and any opt-in approved lessons **without closing any windows**:
+   ```sh
+   pi-squads checkpoint <squad> --summary "<summary>" [--done "<item>"]... [--in-progress "<item>"]... [--question "<item>"]... [--loose-end "<text>"]... [--lesson "<text>"]... --cwd "<workspace>" --json
    ```
+2. Always end with **Continue** — never show a close-windows menu on a Checkpoint. Use the returned `replacementBriefText` anytime you brief a replacement seat or fresh independent reviewer.
 
-### 5. Regroup (days later)
-1. Run `pi-squads regroup <squad> [--focus "<today's focus>"] --cwd "<workspace>" --json`.
-2. Wake each seat in `seatsToWake` by exact `peerId` (works for both Pi and Antigravity seats):
-   ```js
-   comms_windows({ action: "wake", target: "<peerId>" })
+### 5. Finish (work-aware closeout & harvest)
+1. Preview first (read-only): run `pi-squads finish <squad> --preview --caller-id <your-session-id> --cwd "<workspace>" --json` and check any currently **open** seats for a quick final delta or *"no change"* (never wake closed seats).
+2. Show **one short wrap-up summary, one call** (**Finish / Wait / Pause instead / Cancel**), flagging any busy or unconfirmed open seats plainly so live work is never silently lost.
+3. On **Finish**, seal the closeout and sync deliberate loose ends (and opt-in approved lessons) into Per-Project Memory **first**:
+   ```sh
+   pi-squads finish <squad> --outcome <met|partial|unverified> --summary "<summary>" [--change "<item>"]... [--loose-end "<text>"]... [--lesson "<text>"]... [--uncertainty "<text>"] --caller-id <your-session-id> --cwd "<workspace>" --json
    ```
-   - If wake fails (e.g. `TRANSCRIPT_NOT_FOUND`) and the user approves replacing the seat, spawn with `comms_windows({ action: "spawn", runtime: seat.runtime, name: seat.peerName, cwd: seat.cwd, fresh: true /*, model: seat.model when present */ })` and run `pi-squads bind <squad> <role>=<newUuid>`.
-   - If you are in a **new** Main session (not the original one that spawned the squad) and `wake` returns `NOT_IN_LINEAGE`, call `comms_windows({ action: "takeover", targets: [<seat peerIds>] })` first — Pi will pop a single native human approval prompt, transfer ownership + chat approvals to this chat, and then `wake` will succeed cleanly.
-3. Send each woken seat its `reminderText` with a `subject`:
-   ```js
-   comms_message({ to: "<peerId>", subject: "Squad <squad> regroup", text: "<reminderText>" })
+4. Stop each seat in `seatsToStop` **individually by exact UUID** via `comms_windows({ action: "stop", target: "<peerId>" })` (never use lineage-wide `stop all` for squad Finish!).
+5. Confirm verified stop receipts:
+   ```sh
+   pi-squads finish-confirm <squad> <role1>=closed <role2>=closed --cwd "<workspace>" --json
    ```
-4. If `pendingSeats` is non-empty, ask the user whether to spawn, `bind`, and brief them via `comms_message` using each seat's `kickoffText`.
+   - If any stop fails, record `<role>=failed` — squad stays truthfully `closeout_incomplete`. Retrying `finish` + `finish-confirm` closes ONLY the remaining window(s) without duplicating the wrap-up or loose ends.
 
-### 6. Take over a teammate/squad or Clean up leftovers
-- **Take over** (*"Take over yesterday's checkout squad"* or *"Take over old-helper from Chat A"*): inspect read-only via `comms_windows({ action: "list", scope: "all" })` (and `pi-squads status <squad> --json` if a squad was named), explain what will move in plain English (no UUIDs needed from the user), then call `comms_windows({ action: "takeover", target | targets | fromOwner })`. Pi prompts the user for final approval and grants chat approval automatically unless previously revoked.
-- **Clean up** (*"Clean up leftover windows"*): call `comms_windows({ action: "cleanup", mode: "scan" })` first, explain what was found in plain English (confirming active teams and saved chat history won't be touched), ask which action they prefer (`close_orphans`, `takeover_orphans`, or `prune_only`), then invoke `comms_windows({ action: "cleanup", mode })` (which pops the final approval prompt).
+### 6. Optional Park & Regroup (close/reopen windows together)
+- **Park (optional):** `pi-squads park <squad> --note "<summary>" --plan --cwd "<workspace>" --json` → stop each seat in `seatsToStop` by exact `peerId` → `pi-squads receipts <squad> --op park <role>=closed ... --cwd "<workspace>" --json`.
+- **Regroup (optional):** `pi-squads regroup <squad> [--focus "<today's focus>"] --plan --cwd "<workspace>" --json` → wake each seat in `seatsToWake` by exact `peerId` → `pi-squads receipts <squad> --op regroup <role>=woken ... --cwd "<workspace>" --json` → send each woken seat its `reminderText`.
+  - If `wake` fails (e.g. `TRANSCRIPT_NOT_FOUND`) and the user approves replacing the seat, spawn fresh (`fresh: true`), `bind`, and brief via `latestCheckpoint` or `kickoffText`.
+  - If you are in a **new** Main session and `wake` returns `NOT_IN_LINEAGE`, call `comms_windows({ action: "takeover", targets: [<seat peerIds>] })` first.
 
-### 7. Add or retire a seat
-- **Add:** `pi-squads add <squad> <expert> [--role <alias>] [--runtime <pi|agy>] --cwd "<workspace>" --json` → `comms_windows({ action: "spawn", runtime: seat.runtime, ... })` → `bind` → `comms_message` with `subject` and `kickoffText`.
+### 7. Per-Project Long-Term Memory (Open Loose Ends & Approved Lessons)
+- View memory: `pi-squads memory show [--area <slug>] [--all] --cwd "<workspace>" --json`
+- Log or resolve loose ends: `pi-squads memory loose-end "<text>" [--area <slug>] [--owner <name>]` · `pi-squads memory resolve <LE-ID> [--status done|dropped] [--note "<note>"]`
+- Add, replace, or retire lessons: `pi-squads memory lesson "<text>" [--when "<when>"] [--area <slug>]` · `pi-squads memory replace-lesson <LS-ID> "<new>"` · `pi-squads memory retire-lesson <LS-ID>`
+- Reconnect after moving a repo folder: `pi-squads memory projects --json` → `pi-squads memory reconnect <projectKey> --cwd "<workspace>"`
+
+### 8. Take over a teammate/squad or Clean up leftovers
+- **Take over:** inspect read-only via `comms_windows({ action: "list", scope: "all" })`, explain what will move in plain English, then call `comms_windows({ action: "takeover", target | targets | fromOwner })`.
+- **Clean up:** call `comms_windows({ action: "cleanup", mode: "scan" })`, explain what was found in plain English, then invoke `comms_windows({ action: "cleanup", mode })`.
+
+### 9. Add or retire a seat
+- **Add:** `pi-squads add <squad> <expert> [--role <alias>] [--runtime <pi|agy>] --cwd "<workspace>" --json` → `comms_windows({ action: "spawn", runtime: seat.runtime, ... })` → `bind` → `comms_message` with `subject` and `kickoffText` (automatically uses the latest Checkpoint handoff brief if one exists).
 - **Retire:** `pi-squads retire <squad> --role <role> [--reason "<why>"] --cwd "<workspace>" --json` → if `stopTarget` is non-null, call `comms_windows({ action: "stop", target: stopTarget.peerId })`.

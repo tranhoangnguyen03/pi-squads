@@ -2,27 +2,48 @@ export function renderRosterTable(seats) {
   const rows = seats.map((s) => {
     const title = s.expertTitle ? `${s.expertTitle} (\`${s.expert}\`)` : `\`${s.expert}\``;
     const state = s.state || 'pending';
-    return `| \`${s.role}\` | ${title} | \`${s.runtime}\` | \`${state}\` | \`${s.peerName}\` | \`${s.briefPath}\` |`;
+    const notes = s.notesPath || s.briefPath;
+    return `| \`${s.role}\` | ${title} | \`${s.runtime}\` | \`${state}\` | \`${s.peerName}\` | \`${notes}\` |`;
   });
   return [
-    '| Role | Expert | Runtime | State | Peer Name | Member Notes |',
+    '| Role | Expert | Runtime | State | Peer Name | Personal Notebook |',
     '| --- | --- | --- | --- | --- | --- |',
     ...rows,
   ].join('\n');
 }
 
-export function renderCharter({ squadName, workspace, goal, seats, createdAt, logPath, artifactsDir }) {
+export function renderCharter({
+  squadName,
+  missionId,
+  workspace,
+  projectKey,
+  area = 'general',
+  goal = '',
+  doneWhen = '',
+  outOfBounds = '',
+  seats,
+  createdAt,
+  logPath,
+  artifactsDir,
+}) {
   return `# Squad Charter — ${squadName}
 
-> **Ownership rule:** Only **Main** updates this file. All squad members read it as the shared source of truth.
+> **Ownership rule:** Only **Main** updates this file. All squad members read it as the shared source of truth. Frozen seat briefs record launch history; this charter carries current agreed decisions and scope updates.
 
-- **Workspace:** \`${workspace}\`
-- **Created:** ${createdAt}
+- **Mission ID:** \`${missionId || squadName}\`
+- **Checkout:** \`${workspace}\`
+${projectKey ? `- **Project Memory Key:** \`${projectKey}\` (area: \`${area}\`)\n` : ''}- **Created:** ${createdAt}
 - **Bulletin board (append-only):** \`${logPath}\`
 - **Shared deliverables folder:** \`${artifactsDir}\`
 
 ## Goal
-${goal || '_Describe the shared mission and what "done" looks like here._'}
+${goal || '_Describe the shared mission here._'}
+
+## Done When
+${doneWhen || '_State concrete completion / verification criteria here._'}
+
+## Out of Bounds
+${outOfBounds || '_List files, systems, or scope this squad must not touch._'}
 
 ## Roster
 <!-- pi-squads:roster:start -->
@@ -53,47 +74,200 @@ export function syncCharterRoster(charterContent, seats) {
   return `${before}\n${renderRosterTable(seats)}\n${after}`;
 }
 
-export function renderMemberBrief({ squadName, workspace, seat, expert, charterPath, logPath, artifactsDir }) {
-  const refsSection = expert.refs.length
-    ? `\n## Suggested References\n${expert.refs.map((r) => `- \`${r}\``).join('\n')}\n`
+/**
+ * Immutable Frozen Launch Brief (`members/<role>.brief.md`).
+ * Resolved once at seat assignment and kept strictly separate from the specialist's
+ * writable personal notebook (`members/<role>.md`).
+ */
+export function renderFrozenSeatBrief({
+  squadName,
+  missionId,
+  workspace,
+  seat,
+  expert,
+  charterPath,
+  logPath,
+  artifactsDir,
+  goal = '',
+  doneWhen = '',
+  outOfBounds = '',
+  frozenAt = new Date().toISOString(),
+}) {
+  const refsSection = expert.refs?.length
+    ? `\n## Suggested References (open on demand)\n${expert.refs.map((r) => `- \`${r}\``).join('\n')}\n`
     : '';
+  const missionLines = [
+    goal ? `- **Goal:** ${goal}` : null,
+    doneWhen ? `- **Done when:** ${doneWhen}` : null,
+    outOfBounds ? `- **Out of bounds:** ${outOfBounds}` : null,
+  ].filter(Boolean);
 
-  return `# ${expert.title} — Seat \`${seat.role}\` (Squad \`${squadName}\`)
+  return `# Frozen Launch Brief — ${expert.title} (Seat \`${seat.role}\`, Squad \`${squadName}\`)
 
+> **Read-only launch snapshot** frozen at ${frozenAt}. Never edit this file. For current scope updates, always check \`CHARTER.md\`; write your working notes only in your personal notebook (\`${seat.notesPath || seat.briefPath}\`).
+
+- **Mission ID:** \`${missionId || squadName}\`
 - **Squad:** \`${squadName}\`
 - **Peer Name:** \`${seat.peerName}\`
 - **Expert Profile:** \`${expert.id}\` (${expert.source})
-- **Workspace:** \`${workspace}\`
+- **Checkout:** \`${workspace}\`
 - **Shared Charter (read-only):** \`${charterPath}\`
+- **Personal Notebook (write here):** \`${seat.notesPath || seat.briefPath}\`
 - **Bulletin Board (append-only):** \`${logPath}\`
 - **Shared Deliverables Folder:** \`${artifactsDir}\`
-
-## Your Operating Contract
+${missionLines.length ? `\n## Mission Context at Launch\n${missionLines.join('\n')}\n` : ''}
+## Specialist Operating Contract
 ${expert.body}
 ${refsSection}
 ## Squad Working Rules
-1. **Re-read this file and \`CHARTER.md\`** after any compaction or wake before taking action.
-2. **Write only to your own file** (below under *Running Notes*) and drop finished deliverables in \`${artifactsDir}\` (or the workspace path explicitly requested by the user/Main).
-3. **Never edit \`CHARTER.md\` or another member's file directly.** Report verified findings and proposed decisions back to **Main** so Main updates \`CHARTER.md\`.
-4. **Log milestones:** Optionally append a single dated line at the bottom of \`${logPath}\` when you complete a deliverable.
-
-## Running Notes
-_Keep concise, up-to-date findings, open questions, and file paths here so you can recover cleanly after compaction or wake._
+1. **Re-read this frozen brief and \`CHARTER.md\`** after any compaction or wake before taking action.
+2. **Write only to your personal notebook** (\`${seat.notesPath || seat.briefPath}\`) and drop finished deliverables in \`${artifactsDir}\` (or the workspace path explicitly requested by the Captain/Main).
+3. **Never edit \`CHARTER.md\`, this frozen brief, or another teammate's notebook.**
+4. **Report material direct steering:** If the Captain steers you directly in your window and changes scope, deliverables, or dependencies, send Main a short delta (what changed, what is done, evidence, what remains) so Main updates \`CHARTER.md\` and notifies affected teammates.
+5. **Log milestones:** Optionally append a dated one-liner to \`${logPath}\` when you finish a deliverable.
 `;
 }
 
+/**
+ * Writable Personal Notebook (`members/<role>.md`).
+ * Owned strictly by this specialist for running notes, findings, and open questions.
+ */
+export function renderMemberNotebook({ squadName, workspace, seat, expert, frozenBriefPath, charterPath, logPath, artifactsDir }) {
+  return `# Personal Notebook — ${expert.title} (Seat \`${seat.role}\`, Squad \`${squadName}\`)
+
+- **Frozen Launch Brief (read-only):** \`${frozenBriefPath}\`
+- **Shared Charter (read-only, Main updates):** \`${charterPath}\`
+- **Checkout:** \`${workspace}\`
+- **Bulletin Board (append-only):** \`${logPath}\`
+- **Shared Deliverables Folder:** \`${artifactsDir}\`
+
+## Current Deliverable & Latest Handback
+_Record your latest verified output, evidence (tests/commands), and any unconfirmed work here._
+
+## Running Notes & Open Questions
+_Keep concise, up-to-date findings, file paths, and open blockers here so you recover cleanly after compaction or wake._
+`;
+}
+
+// Backward-compatible alias if any caller still imports renderMemberBrief
+export function renderMemberBrief(opts) {
+  return renderFrozenSeatBrief(opts);
+}
+
 export function renderKickoffMessage({ squadName, seat, charterPath, logPath, artifactsDir }) {
+  const frozenBrief = seat.frozenBriefPath || seat.briefPath;
+  const notebook = seat.notesPath || seat.briefPath;
   return [
     `You are "${seat.role}" (${seat.expert}) in squad "${squadName}".`,
-    `Read your brief (${seat.briefPath}) and the squad charter (${charterPath}) now, and re-read them after any compaction or wake.`,
-    `Shared log: ${logPath} | Deliverables: ${artifactsDir}`,
+    `Read your frozen brief (${frozenBrief}) and the squad charter (${charterPath}) now, and re-read them after any compaction or wake.`,
+    `Write your running notes only in your personal notebook (${notebook}). Shared log: ${logPath} | Deliverables: ${artifactsDir}`,
+    `If the Captain steers you directly and changes scope or dependencies, report the material delta to Main.`,
     `Reply with a 1-line ack confirming your remit.`,
   ].join('\n');
 }
 
-export function renderRegroupMessage({ squadName, seat, charterPath, focus }) {
+export function renderRegroupMessage({ squadName, seat, charterPath, focus, latestCheckpointPath }) {
+  const frozenBrief = seat.frozenBriefPath || seat.briefPath;
   const focusLine = focus ? ` Today's focus: ${focus}` : '';
-  return `Squad "${squadName}" is regrouping. Re-read your brief (${seat.briefPath}) and the latest charter (${charterPath}) before acting.${focusLine} Reply with a 1-line ack when caught up.`;
+  const cpLine = latestCheckpointPath ? ` Latest checkpoint: ${latestCheckpointPath}.` : '';
+  return `Squad "${squadName}" is regrouping. Re-read your frozen brief (${frozenBrief}) and the latest charter (${charterPath}) before acting.${cpLine}${focusLine} Reply with a 1-line ack when caught up.`;
+}
+
+export function renderCheckpointMarkdown(cp) {
+  const ev = cp.checkoutEvidence || {};
+  const revLine = ev.isGit
+    ? `\`${ev.branch || 'HEAD'}@${ev.commit || 'unknown'}\`${ev.dirty ? ' *(uncommitted changes present)*' : ' *(clean working tree)*'}`
+    : '_non-Git directory_';
+
+  const listOrNone = (items, fmt = (x) => `- ${x}`) =>
+    Array.isArray(items) && items.length > 0 ? items.map(fmt).join('\n') : '- _None recorded._';
+
+  return `# Checkpoint ${cp.checkpointId} — Squad \`${cp.squadName}\`
+
+- **Mission ID:** \`${cp.missionId}\`
+- **Recorded:** ${cp.createdAt}
+- **Author:** ${cp.author || 'Main'}
+- **Checkout:** \`${ev.checkout || cp.workspace}\` (${revLine})
+- **Next Action:** Continue (windows left running — Checkpoint never closes seats)
+
+## Summary
+${cp.summary || '_No summary provided._'}
+
+## Completed & Verified
+${listOrNone(cp.completed)}
+
+## In Progress / Unverified
+${listOrNone(cp.inProgress)}
+
+## Open Questions & Blockers
+${listOrNone(cp.openQuestions)}
+
+## Loose Ends Tracked
+${listOrNone(cp.looseEnds, (l) => `- **${l.id}** (${l.area || 'general'} · owner: ${l.owner || 'unassigned'}): ${l.text}${l.clearingCondition ? ` — _Done when:_ ${l.clearingCondition}` : ''}`)}
+`;
+}
+
+/**
+ * Bias-free handoff brief built directly from a Checkpoint for briefing a
+ * replacement specialist or an independent fresh reviewer (no predecessor chat dump).
+ */
+export function renderReplacementBrief({ squadName, role, expertId, seat, checkpoint, charterPath, logPath, artifactsDir }) {
+  const ev = checkpoint.checkoutEvidence || {};
+  const rev = ev.isGit ? `${ev.branch || 'HEAD'}@${ev.commit || 'unknown'}${ev.dirty ? ' (dirty)' : ''}` : 'non-Git';
+  const frozenBrief = seat?.frozenBriefPath || null;
+  const notesPath = seat?.notesPath || seat?.briefPath || null;
+  return [
+    `Handoff brief for ${role ? `seat "${role}"` : 'independent reviewer'}${expertId ? ` (${expertId})` : ''} on squad "${squadName}".`,
+    `Checkout: ${ev.checkout || checkpoint.workspace} (${rev}).`,
+    frozenBrief ? `Frozen Role Brief (read-only): ${frozenBrief}` : null,
+    notesPath ? `Personal Notebook (write here): ${notesPath}` : null,
+    `Checkpoint (${checkpoint.checkpointId}): ${checkpoint.filePath}`,
+    `Shared Charter: ${charterPath} | Log: ${logPath} | Deliverables: ${artifactsDir}`,
+    checkpoint.summary ? `Current state: ${checkpoint.summary}` : null,
+    checkpoint.openQuestions?.length ? `Open questions: ${checkpoint.openQuestions.join('; ')}` : null,
+    `Start from verified evidence in the checkpoint and charter—verify claims independently rather than assuming prior conclusions.`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function renderCloseoutMarkdown(closeout) {
+  const ev = closeout.checkoutEvidence || {};
+  const revLine = ev.isGit
+    ? `\`${ev.branch || 'HEAD'}@${ev.commit || 'unknown'}\`${ev.dirty ? ' *(uncommitted changes present)*' : ' *(clean working tree)*'}`
+    : '_non-Git directory_';
+
+  const listOrNone = (items, fmt = (x) => `- ${x}`) =>
+    Array.isArray(items) && items.length > 0 ? items.map(fmt).join('\n') : '- _None._';
+
+  const seatLines = (closeout.seatDispositions || []).map((s) => {
+    const err = s.error ? ` — error: ${s.error}` : '';
+    return `- \`${s.role}\` (${s.peerName}, id=\`${s.peerId || 'unbound'}\`): **${s.disposition}**${err}`;
+  });
+
+  return `# Closeout ${closeout.closeoutId} — Squad \`${closeout.squadName}\`
+
+- **Mission ID:** \`${closeout.missionId}\`
+- **Sealed:** ${closeout.sealedAt}
+- **Work Outcome:** \`${closeout.workOutcome}\` *(separate from window closure state)*
+- **Window Closure State:** \`${closeout.closureState}\`
+- **Checkout:** \`${ev.checkout || closeout.workspace}\` (${revLine})
+${closeout.acceptedUncertainty ? `- **Accepted Uncertainty:** ${closeout.acceptedUncertainty}\n` : ''}
+## Outcome Summary
+${closeout.summary || '_No outcome summary provided._'}
+
+## Key Changes & Decisions
+${listOrNone(closeout.changes)}
+
+## Deliberate Loose Ends Carried Forward
+${listOrNone(closeout.looseEnds, (l) => `- **${l.id}** (${l.area || 'general'} · owner: ${l.owner || 'unassigned'}): ${l.text}${l.clearingCondition ? ` — _Done when:_ ${l.clearingCondition}` : ''}`)}
+
+## Approved Project Lessons Saved
+${listOrNone(closeout.approvedLessons, (l) => `- **${l.id}** (${l.area || 'general'}): ${l.text}${l.when ? ` — _When:_ ${l.when}` : ''}`)}
+
+## Verified Seat Dispositions
+${seatLines.length ? seatLines.join('\n') : '- _No bound seats._'}
+`;
 }
 
 export function formatLogEntry({ timestamp = new Date().toISOString(), who, text }) {

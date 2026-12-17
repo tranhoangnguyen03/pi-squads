@@ -12,17 +12,24 @@ Research across modern multi-agent teams (blackboard systems, Claude Code Agent 
 ~/.pi-squads/                              # Private on your machine (never touches Git or SharePoint)
 ├── experts/                               # Reusable roles (Backend, Designer, DevOps, Marketer...)
 ├── formations/                            # Optional starter team lists
+├── projects/
+│   └── my-app-a1b2c3d4/                   # Shared across linked Git worktrees of the same repo
+│       └── memory/
+│           └── memory.json                # Open loose ends (LE-001) + opt-in approved lessons (LS-001)
 └── workspaces/
-    └── my-app-9f3c/                       # Automatically linked to your working folder
+    └── my-app-9f3c/                       # Tied strictly to one exact checkout folder
         └── squads/
             └── checkout/                  # One folder per squad
                 ├── CHARTER.md             # ONLY Main updates this (shared goal, decisions, links)
                 ├── log.md                 # Bulletin board: anyone can add a dated line at the bottom
                 ├── squad.json             # Roster: working folder + exact open window IDs
-                ├── members/               # Each expert writes ONLY to their own file (all can read)
-                │   ├── backend.md         # Job description + Backend's running notes
-                │   └── designer.md        # Job description + Designer's running notes
-                └── artifacts/             # Draft specs, reviews, diagrams, plans
+                ├── members/               # Frozen contract + each expert's own writable notebook
+                │   ├── backend.brief.md   # Immutable resolved role contract (frozen at prepare/add)
+                │   ├── backend.md         # Backend's running notes (only Backend edits)
+                │   ├── designer.brief.md  # Immutable resolved role contract
+                │   └── designer.md        # Designer's running notes (only Designer edits)
+                ├── checkpoints/           # Dated mid-mission snapshots (CP-001.md, ...)
+                └── artifacts/             # Draft specs, CLOSEOUT.md, plans
 ```
 
 **Why this simple split works so well:**
@@ -230,15 +237,35 @@ After a busy week, a couple of windows from closed Main chats are still sitting 
 
 ---
 
+### Scenario 11: Save a mid-mission Checkpoint (without stopping anyone)
+You hit a major milestone on a multi-day mission — or you want to swap in a fresh seat or spin up an independent reviewer without losing context.
+- **You say to Main:** *"Save a checkpoint for `checkout` — API is done, UI polish is left, and note that we still need 429 retry backoff."*
+- Main runs `pi-squads checkpoint`, which writes a dated `checkpoints/CP-*.md` capturing the exact checkout folder, Git branch, commit, and dirty flag, records any deliberate loose ends into Project Memory, and generates a compact replacement brief.
+- **Windows stay open** — and if you add a replacement seat later (`pi-squads add`), it automatically receives the latest checkpoint brief instead of wading through old logs.
+
+---
+
+### Scenario 12: Finish a mission cleanly and bank Project Memory
+The mission is complete and you want to close out the team permanently instead of parking it.
+- **You say to Main:** *"Finish the `checkout` squad and save our webhook retry lesson to project memory."*
+- Main first previews live windows (`pi-squads finish checkout --preview`), flagging any busy, foreign-owned, or cross-squad shared windows before closing anything.
+- Once ready, Main seals `artifacts/CLOSEOUT.md` and saves any loose ends (plus any lessons you explicitly approved) into `~/.pi-squads/projects/<projectKey>/memory/` **before** stopping windows.
+- If one window fails to close halfway through, the squad stays in `Closeout incomplete` so retrying closes only the remaining window(s) without duplicating the closeout note or loose ends. Once all planned stops are verified closed, the squad archives read-only (`finished`) — and the next squad you assemble in that project (even in a linked Git worktree) automatically sees those open loose ends and matching lessons.
+
+---
+
 ## Early-Warning Trouble Checklist (Things to Watch Out For)
 
 | Potential Trouble | What Would Go Wrong | How Our Flow Prevents It |
 |---|---|---|
 | **Two experts edit the same code file at once** | One silently overwrites the other's code | Assign non-overlapping files/folders (or give parallel coders separate git branches/worktrees) |
-| **Two experts edit `CHARTER.md` at once** | Corrupted or conflicting team decisions | Only **Main** edits `CHARTER.md`; each expert writes only to their own `members/<role>.md` |
-| **Long chats get summarized (compacted)** | Expert slowly forgets their role or constraints | Role + goal live in files on disk, not just chat; Main sends a 1-line "re-read your file" nudge on regroup |
+| **Two experts edit `CHARTER.md` at once** | Corrupted or conflicting team decisions | Only **Main** edits `CHARTER.md`; each expert writes only to their own `members/<role>.md` while `members/<role>.brief.md` stays frozen |
+| **Long chats get summarized (compacted)** | Expert slowly forgets their role or constraints | Role contract + goal live in files on disk, not just chat; Main sends a 1-line "re-read your file" nudge on regroup |
+| **Working across two projects or linked Git worktrees** | Memories leak across unrelated projects, or worktrees forget each other | Project Memory keys off `--git-common-dir` (shared across linked worktrees, never mixed across separate repos); live squads stay tied to their exact checkout folder and tag cross-checkout items clearly |
+| **Finish fails halfway through closing windows** | Duplicate closeout notes, duplicate loose ends, or half-closed teams marked done | `finish` seals `CLOSEOUT.md` & memory once with idempotent keys, enters `closeout_incomplete` until every planned stop is verified closed, and retries only remaining open seats |
+| **Resolved loose ends coming back to life** | Re-running finish or old notes resurrects completed follow-ups | Loose ends have permanent IDs (`LE-001`) and source keys; once marked `done` or `dropped`, replays skip them permanently |
 | **Direct squadmate chat goes off the rails** | Two agents loop back-and-forth or make secret decisions Main doesn't see | Default to Main-in-the-middle in v1; in v2, Main grants a temporary direct link on request for a specific issue and revokes it once solved |
-| **Parking without saving state** | You regroup next week and nobody remembers what's left to do | `park` updates `CHARTER.md` *before* closing the windows |
-| **Two squads running at the same time** | One Main closes or reuses another squad's window | `pi-comms` lineage scopes `spawn` reuse, `list`, `wake`, `stop`, and `stop all` strictly to each Main's own descendants |
+| **Parking without saving state** | You regroup next week and nobody remembers what's left to do | `park` updates `CHARTER.md` *before* closing the windows, and never closes a window shared with another live squad |
+| **Two squads running at the same time** | One Main closes or reuses another squad's window | `pi-comms` lineage scopes `spawn` reuse, `list`, `wake`, `stop`, and `stop all` strictly to each Main's own descendants, and `pi-squads` locks peer-ID reservations across all checkouts |
 | **Clearing a Main window (`/clear` or `/new`)** | Fresh chat loses control of open teammates | Clearing wipes old chat memory and silently carries window ownership + approvals forward to the fresh chat (zero permission nags) |
 | **Leftover windows from a closed Main** | Orphaned terminals pile up | Automatic leftover banner in `/squads` → Windows (`c` to clean up) or ask any Main *"Clean up leftover windows"* |

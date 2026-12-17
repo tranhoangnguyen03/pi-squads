@@ -64,9 +64,11 @@ function buildSquadDetailText(sq) {
   const activeSeats = sq.seats.filter((s) => s.state !== 'retired');
   const retiredSeats = sq.seats.filter((s) => s.state === 'retired');
   const lines = [
-    `Status:  ${sq.status}`,
-    `Project: ${sq.workspace}`,
-    ...(sq.goal ? [`Goal:    ${sq.goal}`] : []),
+    `Status:   ${sq.status}`,
+    `Checkout: ${sq.workspace}`,
+    ...(sq.goal ? [`Goal:     ${sq.goal}`] : []),
+    ...(sq.workSummary ? [`Work:     ${sq.workSummary}`] : []),
+    ...(sq.windowSummary ? [`Windows:  ${sq.windowSummary}`] : []),
     '',
     'SEATS',
   ];
@@ -75,7 +77,27 @@ function buildSquadDetailText(sq) {
   } else {
     for (const s of activeSeats) {
       const stateIcon =
-        s.liveStatus === 'online' ? '● Online' : s.liveStatus === 'unknown' ? '? Unknown' : s.peerId ? '○ Saved offline' : '· Not opened yet';
+        s.liveState === 'closed' || s.state === 'closed'
+          ? '✓ Closed'
+          : s.liveState === 'retired' || s.state === 'retired'
+            ? '· Retired'
+            : s.liveState === 'online_mine' || s.liveState === 'online_open'
+              ? (s.busy ? '● Working' : '● Online')
+              : s.liveState === 'online_other'
+                ? `● Owned by ${s.ownerName || 'another chat'}`
+                : s.liveState === 'online_orphan'
+                  ? '● No active boss'
+                  : s.liveState === 'disconnected'
+                    ? '! Disconnected'
+                    : s.liveState === 'missing'
+                      ? '! Missing'
+                      : s.liveStatus === 'online'
+                        ? '● Online'
+                        : s.liveStatus === 'unknown'
+                          ? '? Unknown'
+                          : s.peerId
+                            ? '○ Saved offline'
+                            : '· Not opened yet';
       lines.push(`  • ${s.role} ${runtimeTag(s.runtime)} · ${stateIcon} · ${s.expert}`);
     }
   }
@@ -98,8 +120,15 @@ function buildSquadDetailText(sq) {
   lines.push(
     '',
     'NEXT ACTIONS (say to Main)',
-    `  • "Regroup ${sq.name} — today we are working on ..."`,
-    `  • "Park ${sq.name}"`,
+    ...(sq.status === 'finished'
+      ? [`  • Squad "${sq.name}" is archived read-only.`]
+      : sq.status === 'closeout_incomplete'
+        ? [`  • "Retry finishing ${sq.name}"`]
+        : [
+            `  • "Checkpoint ${sq.name}" (save progress & keep windows open)`,
+            `  • "Finish ${sq.name}" (wrap up, carry loose ends, close windows)`,
+            `  • "Regroup ${sq.name}" / "Park ${sq.name}" (optional pause/reopen)`,
+          ]),
   );
   return lines.join('\n');
 }
@@ -203,25 +232,36 @@ async function runModalSession(modal, { cwd, initialTab, initialAll, callerId, o
         const active = sq.seats.filter((s) => s.state !== 'retired');
         const online = active.filter((s) => s.liveStatus === 'online').length;
         const unknown = active.some((s) => s.liveStatus === 'unknown');
-        const countLabel = unknown ? `${active.length} seats · status unknown` : `${online}/${active.length} online`;
-        const dot = sq.status === 'active' || online > 0 ? '●' : '○';
+        const countLabel =
+          sq.status === 'finished'
+            ? `finished · ${sq.closeout?.workOutcome || 'archived'}`
+            : sq.status === 'closeout_incomplete'
+              ? 'closeout incomplete'
+              : unknown
+                ? `${active.length} seats · status unknown`
+                : `${online}/${active.length} online`;
+        const dot = sq.status === 'finished' ? '✓' : sq.status === 'closeout_incomplete' ? '!' : sq.status === 'active' || online > 0 ? '●' : '○';
         return {
           id: `squad:${sq.squadDir}`,
           kind: 'squad',
           squad: sq,
           badge: dot,
-          badgeTone: sq.status === 'active' || online > 0 ? 'success' : 'muted',
+          badgeTone: sq.status === 'closeout_incomplete' ? 'warning' : sq.status === 'active' || online > 0 ? 'success' : 'muted',
           label: `${sq.name} (${sq.status} · ${countLabel})`,
-          detail: showAllProjects ? sq.workspace : sq.goal || '',
+          detail: showAllProjects ? sq.workspace : sq.windowSummary || sq.goal || '',
         };
       });
 
+      const memTag =
+        !showAllProjects && snapshot.projectMemory?.totalOpenLooseEnds > 0
+          ? ` · ${snapshot.projectMemory.totalOpenLooseEnds} open loose end(s)`
+          : '';
       const subtitle =
         items.length === 0
-          ? `${showAllProjects ? 'All projects' : `Project: ${snapshot.projectName}`} · Try: "${STARTER_PROMPT}"`
+          ? `${showAllProjects ? 'All projects' : `Project: ${snapshot.projectName}${memTag}`} · Try: "${STARTER_PROMPT}"`
           : showAllProjects
             ? `Scope: All projects (${items.length} squads)`
-            : `Project: ${snapshot.projectName} (${items.length} squads)`;
+            : `Project: ${snapshot.projectName} (${items.length} squads${memTag})`;
 
       const res = await modal.selectView({
         tab: 'squads',

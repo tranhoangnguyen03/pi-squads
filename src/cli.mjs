@@ -7,20 +7,40 @@ import { listFormations } from './formations.mjs';
 import {
   buildAdminSnapshot,
   GUIDE_DATA,
+  queryCommsWindows,
   renderAdminView,
   renderGuideTab,
   runDoctorCheck,
   runInteractiveAdmin,
 } from './admin.mjs';
-import { canonicalizeWorkspace, getPackageRoot, getSquadsHome } from './paths.mjs';
+import {
+  listProjectMemories,
+  queryProjectMemory,
+  recordLessons,
+  recordLooseEnds,
+  replaceLesson,
+  resolveLooseEnd,
+  retireLesson,
+} from './memory.mjs';
+import {
+  canonicalizeWorkspace,
+  getPackageRoot,
+  getSquadsHome,
+  reconnectProjectMemory,
+} from './paths.mjs';
 import {
   addSeat,
   appendSquadLog,
+  beginFinish,
   bindSeats,
+  createCheckpoint,
   getSquadStatus,
   listSquads,
   parkSquad,
+  planFinish,
   prepareSquad,
+  recordFinishReceipts,
+  recordSeatReceipts,
   regroupSquad,
   retireSeat,
 } from './squad-store.mjs';
@@ -42,14 +62,34 @@ Experts & Formations:
 Squad Lifecycle:
   pi-squads list [--cwd <dir>] [--all] [--json]
   pi-squads prepare <squad> [role:expert | expert ...] [--formation <name>] [--goal <text>]
+                    [--done-when <text>] [--out-of-bounds <text>] [--area <slug>]
                     [--runtime <pi|agy | role=pi|agy>] [--model <id | role=id>] [--dry-run] [--cwd <dir>] [--json]
   pi-squads bind <squad> (<role>=<uuid> ... | --role <role> --peer-id <uuid>) [--kickoff-msg-id <id>] [--cwd <dir>] [--json]
-  pi-squads status <squad> [--cwd <dir>] [--json]
-  pi-squads park <squad> [--note <text>] [--cwd <dir>] [--json]
-  pi-squads regroup <squad> [--focus <text>] [--cwd <dir>] [--json]
+  pi-squads status <squad> [--no-live] [--caller-id <uuid>] [--cwd <dir>] [--json]
+  pi-squads checkpoint <squad> [--summary <text>] [--done <text>]... [--in-progress <text>]...
+                       [--question <text>]... [--loose-end <text>]... [--lesson <text>]... [--cwd <dir>] [--json]
+  pi-squads finish <squad> [--preview] [--outcome <met|partial|unverified>] [--summary <text>]
+                   [--change <text>]... [--loose-end <text>]... [--lesson <text>]... [--uncertainty <text>]
+                   [--confirmed <role1,role2>] [--no-live] [--caller-id <uuid>] [--cwd <dir>] [--json]
+  pi-squads finish-confirm <squad> (<role>=<closed|already_closed|failed|unknown> ...) [--cwd <dir>] [--json]
+  pi-squads park <squad> [--note <text>] [--plan] [--cwd <dir>] [--json]
+  pi-squads regroup <squad> [--focus <text>] [--plan] [--cwd <dir>] [--json]
+  pi-squads receipts <squad> --op <park|regroup> (<role>=<outcome> ...) [--cwd <dir>] [--json]
   pi-squads add <squad> <role:expert | expert> [--role <alias>] [--runtime <pi|agy>] [--model <id>] [--cwd <dir>] [--json]
   pi-squads retire <squad> --role <role> [--reason <text>] [--cwd <dir>] [--json]
   pi-squads log <squad> --who <name> --text <entry> [--cwd <dir>] [--json]
+
+Per-Project Long-Term Memory:
+  pi-squads memory [show] [--area <slug>] [--all] [--cwd <dir>] [--json]
+  pi-squads memory loose-end <text> [--area <slug>] [--owner <name>] [--done-when <text>] [--link <LE-ID>] [--cwd <dir>] [--json]
+  pi-squads memory resolve <LE-ID> [--status <done|dropped>] [--note <text>] [--cwd <dir>] [--json]
+  pi-squads memory lesson <text> [--when <text>] [--area <slug>] [--cwd <dir>] [--json]
+  pi-squads memory retire-lesson <LS-ID> [--reason <text>] [--cwd <dir>] [--json]
+  pi-squads memory replace-lesson <LS-ID> <new-text> [--when <text>] [--area <slug>] [--cwd <dir>] [--json]
+  pi-squads memory projects [--json]
+  pi-squads memory reconnect <project-key> [--cwd <dir>] [--json]
+
+Setup:
   pi-squads install-agy [--target <plugin-dir>] [--json]
 
 Storage:
@@ -61,6 +101,9 @@ const VALUE_FLAGS = new Set([
   '--cwd',
   '--formation',
   '--goal',
+  '--done-when',
+  '--out-of-bounds',
+  '--area',
   '--role',
   '--peer-id',
   '--kickoff-msg-id',
@@ -73,6 +116,24 @@ const VALUE_FLAGS = new Set([
   '--title',
   '--summary',
   '--body',
+  '--outcome',
+  '--uncertainty',
+  '--confirmed',
+  '--caller-id',
+  '--op',
+  '--owner',
+  '--status',
+  '--when',
+  '--link',
+]);
+
+const MULTI_VALUE_FLAGS = new Set([
+  '--done',
+  '--in-progress',
+  '--question',
+  '--change',
+  '--loose-end',
+  '--lesson',
 ]);
 
 function splitKeyValue(raw) {
@@ -114,6 +175,18 @@ function parseArgs(argv) {
       flags.interactive = true;
       continue;
     }
+    if (rawArg === '--preview') {
+      flags.preview = true;
+      continue;
+    }
+    if (rawArg === '--plan') {
+      flags.plan = true;
+      continue;
+    }
+    if (rawArg === '--no-live') {
+      flags.noLive = true;
+      continue;
+    }
 
     let flagName = rawArg;
     let inlineValue;
@@ -137,6 +210,11 @@ function parseArgs(argv) {
       const value = readValue();
       const key = flagName.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
       flags[key] = value;
+    } else if (MULTI_VALUE_FLAGS.has(flagName)) {
+      const value = readValue();
+      const key = flagName.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      if (!Array.isArray(flags[key])) flags[key] = [];
+      flags[key].push(value);
     } else if (flagName === '--runtime') {
       const value = readValue();
       const kv = splitKeyValue(value);
@@ -322,7 +400,7 @@ export async function runCli(argv, io = DEFAULT_IO) {
       if (canInteract) {
         return await runInteractiveAdmin({ cwd, all: Boolean(flags.all), initialTab: tab === 'all' ? 'squads' : tab });
       }
-      const snapshot = buildAdminSnapshot({ cwd, all: Boolean(flags.all) });
+      const snapshot = buildAdminSnapshot({ cwd, all: Boolean(flags.all), callerId: flags.callerId });
       writeOut(io, jsonMode, { tab, ...snapshot }, renderAdminView(snapshot, tab));
       return 0;
     }
@@ -432,6 +510,9 @@ export async function runCli(argv, io = DEFAULT_IO) {
         expertSpecs,
         formationName: flags.formation,
         goal: flags.goal || '',
+        doneWhen: flags.doneWhen || '',
+        outOfBounds: flags.outOfBounds || '',
+        area: flags.area || 'general',
         runtimeOverrides: flags.runtimeMap,
         modelOverrides: flags.modelMap,
         dryRun: Boolean(flags.dryRun),
@@ -439,7 +520,10 @@ export async function runCli(argv, io = DEFAULT_IO) {
       const lines = [
         `${result.dryRun ? '[dry-run] Planned' : 'Prepared'} squad "${result.squad.name}" in ${result.squad.squadDir}`,
         `Charter: ${result.squad.charter}`,
-        ...result.spawnSpecs.map((s) => `- ${s.peerName} (${s.expert}, runtime=${s.runtime}) -> ${s.briefPath}`),
+        ...(result.memoryBrief && (result.memoryBrief.totalOpenLooseEnds > 0 || result.memoryBrief.totalActiveLessons > 0)
+          ? [`Memory (${result.memoryBrief.projectKey}): ${result.memoryBrief.summary}`]
+          : []),
+        ...result.spawnSpecs.map((s) => `- ${s.peerName} (${s.expert}, runtime=${s.runtime}) -> ${s.frozenBriefPath}`),
       ];
       writeOut(io, jsonMode, result, lines.join('\n'));
       return 0;
@@ -472,25 +556,268 @@ export async function runCli(argv, io = DEFAULT_IO) {
 
     if (cmd === 'status') {
       const [squadName] = rest;
-      if (!squadName) throw new Error('Usage: pi-squads status <squad>');
-      const result = getSquadStatus({ cwd, squadName });
+      if (!squadName) throw new Error('Usage: pi-squads status <squad> [--no-live] [--caller-id <uuid>]');
+      const windowsInfo = flags.noLive ? null : queryCommsWindows(process.env, { callerId: flags.callerId });
+      const result = getSquadStatus({ cwd, squadName, windowsInfo, callerId: flags.callerId });
       const lines = [
         `Squad "${result.squad.name}" [${result.squad.status}] (${result.squad.workspace})`,
+        `Work:    ${result.workSummary}`,
+        `Windows: ${result.windowSummary}`,
         `Charter: ${result.squad.charter}`,
         ...result.squad.seats.map(
-          (s) => `- ${s.role} (${s.expert}/${s.runtime}) [${s.state}] peer=${s.peerName} id=${s.peerId || 'unbound'}`
+          (s) =>
+            `- ${s.role} (${s.expert}/${s.runtime}) [${s.state}${s.liveState ? ` / live:${s.liveState}` : ''}] peer=${s.peerName} id=${s.peerId || 'unbound'}`
         ),
       ];
       writeOut(io, jsonMode, result, lines.join('\n'));
       return 0;
     }
 
+    if (cmd === 'checkpoint') {
+      const [squadName] = rest;
+      if (!squadName) throw new Error('Usage: pi-squads checkpoint <squad> [--summary <text>] [--done <text>]... [--loose-end <text>]...');
+      const parseLooseEndFlag = (raw) => {
+        if (raw.trim().startsWith('{')) {
+          try {
+            return JSON.parse(raw);
+          } catch {
+            // fall through to plain text
+          }
+        }
+        return { text: raw, ...(flags.area ? { area: flags.area } : {}) };
+      };
+      const result = createCheckpoint({
+        cwd,
+        squadName,
+        summary: flags.summary || '',
+        completed: flags.done || [],
+        inProgress: flags.inProgress || [],
+        openQuestions: flags.question || [],
+        looseEnds: (flags.looseEnd || []).map(parseLooseEndFlag),
+        approvedLessons: (flags.lesson || []).map((t) => ({ text: t, ...(flags.area ? { area: flags.area } : {}) })),
+        author: flags.who || 'Main',
+      });
+      const lines = [
+        `Saved checkpoint ${result.checkpoint.checkpointId} for squad "${result.squad.name}" (nextAction: continue — windows kept open).`,
+        `File: ${result.checkpoint.filePath}`,
+        ...(result.checkpoint.looseEnds.length
+          ? [`Loose ends tracked (${result.checkpoint.looseEnds.length}): ${result.checkpoint.looseEnds.map((l) => `${l.id} (${l.text})`).join('; ')}`]
+          : []),
+      ];
+      writeOut(io, jsonMode, result, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'finish') {
+      const [squadName] = rest;
+      if (!squadName) throw new Error('Usage: pi-squads finish <squad> [--preview] [--outcome <met|partial|unverified>] [--summary <text>]');
+      const windowsInfo = flags.noLive ? null : queryCommsWindows(process.env, { callerId: flags.callerId });
+      if (flags.preview) {
+        const confirmedRoles = flags.confirmed ? flags.confirmed.split(',').map((s) => s.trim()).filter(Boolean) : [];
+        const plan = planFinish({ cwd, squadName, windowsInfo, callerId: flags.callerId, confirmedRoles });
+        const lines = plan.retryMode
+          ? [
+              `Closeout retry preview for "${plan.squad.name}" (${plan.existingCloseout.closeoutId}):`,
+              ...plan.remainingStops.map((s) => `- still needs close: ${s.peerName} (${s.runtime}, id=${s.peerId}, state=${s.liveState})`),
+            ]
+          : [
+              `Finish preview for "${plan.squad.name}" (${plan.squad.workspace}):`,
+              `Work:    ${plan.workSummary}`,
+              `Windows: ${plan.windowSummary}`,
+              ...(plan.warnings.length ? ['Warnings:', ...plan.warnings.map((w) => `  ! ${w}`)] : []),
+              ...(plan.seatsToStop.length
+                ? ['Windows to close:', ...plan.seatsToStop.map((s) => `  - ${s.peerName} (${s.runtime}, id=${s.peerId})`)]
+                : ['Windows to close: (none — all already closed)']),
+            ];
+        writeOut(io, jsonMode, plan, lines.join('\n'));
+        return 0;
+      }
+
+      const parseItem = (raw) => {
+        if (raw.trim().startsWith('{')) {
+          try {
+            return JSON.parse(raw);
+          } catch {
+            // fall through
+          }
+        }
+        return { text: raw, ...(flags.area ? { area: flags.area } : {}) };
+      };
+      const result = beginFinish({
+        cwd,
+        squadName,
+        workOutcome: flags.outcome || 'met',
+        summary: flags.summary || '',
+        changes: flags.change || [],
+        looseEnds: (flags.looseEnd || []).map(parseItem),
+        approvedLessons: (flags.lesson || []).map(parseItem),
+        acceptedUncertainty: flags.uncertainty || '',
+        windowsInfo,
+        callerId: flags.callerId,
+      });
+      const lines = result.alreadyFinished
+        ? [`Squad "${result.squad.name}" is already finished (${result.closeout.closeoutId}).`]
+        : [
+            `${result.resumedRetry ? 'Resuming' : 'Sealed'} closeout ${result.closeout.closeoutId} for "${result.squad.name}" (status: ${result.squad.status}, work: ${result.closeout.workOutcome}).`,
+            `File: ${result.closeout.filePath}`,
+            ...(result.seatsToStop.length
+              ? [
+                  'Close each window by UUID then run "pi-squads finish-confirm":',
+                  ...result.seatsToStop.map((s) => `- stop ${s.peerName} (${s.runtime}, id=${s.peerId})`),
+                ]
+              : ['All windows already closed — squad archived as finished.']),
+          ];
+      writeOut(io, jsonMode, result, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'finish-confirm') {
+      const [squadName, ...pairArgs] = rest;
+      if (!squadName || pairArgs.length === 0) {
+        throw new Error('Usage: pi-squads finish-confirm <squad> (<role>=<closed|already_closed|failed|unknown> ...)');
+      }
+      const receipts = pairArgs.map((pair) => {
+        const kv = splitKeyValue(pair);
+        if (!kv || !kv[0] || !kv[1]) {
+          throw new Error(`Invalid receipt "${pair}". Expected "<role>=<closed|already_closed|failed|unknown>".`);
+        }
+        return { role: kv[0], outcome: kv[1] };
+      });
+      const result = recordFinishReceipts({ cwd, squadName, receipts });
+      const lines = [
+        result.complete
+          ? `Finished squad "${result.squad.name}" (${result.closeout.closeoutId}) — all planned windows verified closed.`
+          : `Closeout incomplete for "${result.squad.name}" — ${result.remainingStops.length} window(s) still need closure:`,
+        ...result.remainingStops.map((s) => `- remaining: ${s.peerName} (${s.runtime}, id=${s.peerId}, status=${s.disposition})`),
+      ];
+      writeOut(io, jsonMode, result, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'receipts') {
+      const [squadName, ...pairArgs] = rest;
+      if (!squadName || !flags.op || pairArgs.length === 0) {
+        throw new Error('Usage: pi-squads receipts <squad> --op <park|regroup> (<role>=<outcome> ...)');
+      }
+      const receipts = pairArgs.map((pair) => {
+        const kv = splitKeyValue(pair);
+        if (!kv || !kv[0] || !kv[1]) {
+          throw new Error(`Invalid receipt "${pair}". Expected "<role>=<outcome>".`);
+        }
+        return { role: kv[0], outcome: kv[1] };
+      });
+      const result = recordSeatReceipts({ cwd, squadName, operation: flags.op, receipts });
+      const lines = [
+        `Recorded ${result.updated.length} receipt(s) for "${result.squad.name}" (${result.operation}, squad status: ${result.squad.status}).`,
+        ...result.remaining.map((s) => `- retry needed: ${s.peerName} (id=${s.peerId})`),
+      ];
+      writeOut(io, jsonMode, result, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'memory') {
+      const sub = (rest[0] || 'show').toLowerCase();
+      if (sub === 'show' || sub === 'list') {
+        const mem = queryProjectMemory({
+          cwd,
+          area: flags.area || '',
+          maxLooseEndsShown: flags.all ? 200 : 5,
+          maxLessonsShown: flags.all ? 100 : 3,
+          includeClosed: Boolean(flags.all),
+        });
+        const lines = [
+          `Project Memory — ${mem.displayName} (${mem.projectKey}${mem.reconnected ? ', reconnected' : ''})`,
+          `Summary: ${mem.summary}`,
+          ...(mem.knownAreas.length ? [`Known areas: ${mem.knownAreas.join(', ')}`] : []),
+          '',
+          `OPEN LOOSE ENDS (${mem.looseEnds.length}/${mem.totalOpenLooseEnds} shown):`,
+          ...(mem.looseEnds.length
+            ? mem.looseEnds.map(
+                (l) =>
+                  `- ${l.id} [${l.area}] (owner: ${l.owner}, since ${l.createdAt.slice(0, 10)}): ${l.text}${l.fromOtherCheckout ? ' [other checkout]' : ''}`
+              )
+            : ['  (none)']),
+          ...(mem.hiddenMatchingLooseEndsCount > 0 ? [`  ... +${mem.hiddenMatchingLooseEndsCount} more (pass --all to view)`] : []),
+          '',
+          `APPROVED LESSONS (${mem.lessons.length}/${mem.totalActiveLessons} shown):`,
+          ...(mem.lessons.length
+            ? mem.lessons.map((l) => `- ${l.id} [${l.area}]: ${l.text}${l.when ? ` (when: ${l.when})` : ''}`)
+            : ['  (none)']),
+        ];
+        writeOut(io, jsonMode, mem, lines.join('\n'));
+        return 0;
+      }
+      if (sub === 'loose-end') {
+        const text = rest.slice(1).join(' ').trim() || flags.text;
+        if (!text) throw new Error('Usage: pi-squads memory loose-end <text> [--area <slug>] [--owner <name>] [--done-when <text>]');
+        const res = recordLooseEnds({
+          cwd,
+          items: [{ text, area: flags.area || 'general', owner: flags.owner || 'unassigned', clearingCondition: flags.doneWhen || '', linkedFromId: flags.link }],
+          source: { type: 'direct', request: text },
+        });
+        const item = res.recorded[0] || res.updated[0];
+        writeOut(io, jsonMode, res, item ? `Recorded loose end ${item.id} [${item.area}]: ${item.text}` : 'No changes.');
+        return 0;
+      }
+      if (sub === 'resolve') {
+        const id = rest[1];
+        if (!id) throw new Error('Usage: pi-squads memory resolve <LE-ID> [--status done|dropped] [--note <text>]');
+        const res = resolveLooseEnd({ cwd, id, status: flags.status || 'done', note: flags.note || '' });
+        writeOut(io, jsonMode, res, `Marked ${res.looseEnd.id} as ${res.looseEnd.status}.`);
+        return 0;
+      }
+      if (sub === 'lesson') {
+        const text = rest.slice(1).join(' ').trim() || flags.text;
+        if (!text) throw new Error('Usage: pi-squads memory lesson <text> [--when <text>] [--area <slug>]');
+        const res = recordLessons({
+          cwd,
+          items: [{ text, when: flags.when || '', area: flags.area || 'general' }],
+          source: { type: 'direct', request: text },
+        });
+        const item = res.recorded[0] || res.skippedExisting[0];
+        writeOut(io, jsonMode, res, item ? `Saved approved lesson ${item.id} [${item.area}]: ${item.text}` : 'No changes.');
+        return 0;
+      }
+      if (sub === 'retire-lesson') {
+        const id = rest[1];
+        if (!id) throw new Error('Usage: pi-squads memory retire-lesson <LS-ID> [--reason <text>]');
+        const res = retireLesson({ cwd, id, reason: flags.reason || '' });
+        writeOut(io, jsonMode, res, `Retired lesson ${res.lesson.id}.`);
+        return 0;
+      }
+      if (sub === 'replace-lesson') {
+        const id = rest[1];
+        const newText = rest.slice(2).join(' ').trim() || flags.text;
+        if (!id || !newText) throw new Error('Usage: pi-squads memory replace-lesson <LS-ID> <new-text> [--when <text>] [--area <slug>]');
+        const res = replaceLesson({ cwd, id, text: newText, when: flags.when || '', area: flags.area, source: { type: 'direct', request: newText } });
+        writeOut(io, jsonMode, res, `Replaced ${res.replaced.id} with ${res.lesson.id}: ${res.lesson.text}`);
+        return 0;
+      }
+      if (sub === 'projects') {
+        const projects = listProjectMemories();
+        const lines = projects.map(
+          (p) => `- ${p.projectKey} (${p.displayName}, ${p.anchorKind}) · ${p.openLooseEnds} open loose end(s) · ${p.activeLessons} lesson(s)`
+        );
+        writeOut(io, jsonMode, { projects }, lines.join('\n') || '(no saved project memories yet)');
+        return 0;
+      }
+      if (sub === 'reconnect') {
+        const targetKey = rest[1];
+        if (!targetKey) throw new Error('Usage: pi-squads memory reconnect <project-key> [--cwd <dir>]');
+        const res = reconnectProjectMemory({ cwd, targetProjectKey: targetKey });
+        writeOut(io, jsonMode, res, `Reconnected ${res.checkout} to project memory "${res.projectKey}". ${res.note}`);
+        return 0;
+      }
+      throw new Error(`Unknown memory action "${sub}". Run "pi-squads --help" for memory commands.`);
+    }
+
     if (cmd === 'park') {
       const [squadName] = rest;
-      if (!squadName) throw new Error('Usage: pi-squads park <squad> [--note <text>]');
-      const result = parkSquad({ cwd, squadName, note: flags.note || '' });
-      const header =
-        result.squad.status !== 'parked'
+      if (!squadName) throw new Error('Usage: pi-squads park <squad> [--note <text>] [--plan]');
+      const result = parkSquad({ cwd, squadName, note: flags.note || '', planOnly: Boolean(flags.plan) });
+      const header = result.planOnly
+        ? `Park plan for "${result.squad.name}" (${result.seatsToStop.length} window(s) to stop):`
+        : result.squad.status !== 'parked'
           ? `Squad "${result.squad.name}" has no bound seats to park (status: ${result.squad.status}).`
           : result.alreadyParked
             ? `Squad "${result.squad.name}" is already parked (${result.seatsToStop.length} bound seat(s) listed for stop verification).`
@@ -498,6 +825,7 @@ export async function runCli(argv, io = DEFAULT_IO) {
       const lines = [
         header,
         ...result.seatsToStop.map((s) => `- stop ${s.peerName} (${s.runtime}, id=${s.peerId})`),
+        ...(result.skippedSharedSeats || []).map((s) => `- skipped shared seat ${s.role} (id=${s.peerId})`),
       ];
       writeOut(io, jsonMode, result, lines.join('\n'));
       return 0;
@@ -505,10 +833,10 @@ export async function runCli(argv, io = DEFAULT_IO) {
 
     if (cmd === 'regroup') {
       const [squadName] = rest;
-      if (!squadName) throw new Error('Usage: pi-squads regroup <squad> [--focus <text>]');
-      const result = regroupSquad({ cwd, squadName, focus: flags.focus || '' });
+      if (!squadName) throw new Error('Usage: pi-squads regroup <squad> [--focus <text>] [--plan]');
+      const result = regroupSquad({ cwd, squadName, focus: flags.focus || '', planOnly: Boolean(flags.plan) });
       const lines = [
-        `Regrouping squad "${result.squad.name}" (${result.seatsToWake.length} seat(s) to wake, ${result.pendingSeats.length} pending):`,
+        `${result.planOnly ? 'Regroup plan' : 'Regrouping'} squad "${result.squad.name}" (${result.seatsToWake.length} seat(s) to wake, ${result.pendingSeats.length} pending):`,
         ...result.seatsToWake.map((s) => `- wake ${s.peerName} (${s.runtime}, id=${s.peerId})`),
         ...result.pendingSeats.map((s) => `- pending ${s.peerName} (${s.runtime}, not yet bound)`),
       ];

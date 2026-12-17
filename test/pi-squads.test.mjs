@@ -8,7 +8,8 @@ import { promisify } from 'node:util';
 import { runCli } from '../src/cli.mjs';
 import { listExperts, parseFrontmatter, resolveExpert } from '../src/experts.mjs';
 import { listFormations, resolveFormation } from '../src/formations.mjs';
-import { canonicalizeWorkspace, getWorkspaceDir } from '../src/paths.mjs';
+import { queryProjectMemory, recordLooseEnds } from '../src/memory.mjs';
+import { canonicalizeWorkspace, getWorkspaceDir, resolveProjectIdentity } from '../src/paths.mjs';
 
 const execFileAsync = promisify(execFile);
 const BIN_PATH = path.resolve('bin/pi-squads.mjs');
@@ -1084,6 +1085,658 @@ console.log(JSON.stringify({ ok: true, brokerOnline: true, peers: [], leftoverSu
     else process.env.PI_COMMS_BIN = prevCommsBin;
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.2a: linked Git worktrees share Project Memory with separate Checkout folders, plus non-Git reconnect', async () => {
+  const { root, home, wsB: unrelatedDir } = makeTempEnv();
+  const mainRepo = path.join(root, 'repo-main');
+  const worktreeB = path.join(root, 'repo-wt-feature');
+  const nonGitOld = path.join(root, 'plain-old');
+  const nonGitMoved = path.join(root, 'plain-moved');
+  fs.mkdirSync(mainRepo, { recursive: true });
+  fs.mkdirSync(nonGitOld, { recursive: true });
+
+  const prevHome = process.env.PI_SQUADS_HOME;
+  process.env.PI_SQUADS_HOME = home;
+  try {
+    // Initialize a real Git repo + linked worktree
+    execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: mainRepo, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: mainRepo, stdio: 'pipe' });
+    fs.writeFileSync(path.join(mainRepo, 'app.txt'), 'v1\n', 'utf8');
+    execFileSync('git', ['add', 'app.txt'], { cwd: mainRepo, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: mainRepo, stdio: 'pipe' });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat-b', worktreeB], { cwd: mainRepo, stdio: 'pipe' });
+
+    const idMain = resolveProjectIdentity(mainRepo);
+    const idWt = resolveProjectIdentity(worktreeB);
+    const idOther = resolveProjectIdentity(unrelatedDir);
+
+    assert.equal(idMain.anchorKind, 'git-common-dir');
+    assert.equal(idWt.anchorKind, 'git-common-dir');
+    assert.equal(idMain.projectKey, idWt.projectKey, 'linked worktrees must share one projectKey');
+    assert.notEqual(idMain.projectKey, idOther.projectKey, 'unrelated folder must have a separate projectKey');
+    assert.notEqual(getWorkspaceDir(mainRepo), getWorkspaceDir(worktreeB), 'checkouts must keep separate squad folders');
+
+    // Dirty mainRepo, prepare squad + checkpoint with loose end
+    fs.writeFileSync(path.join(mainRepo, 'app.txt'), 'v1-dirty\n', 'utf8');
+    const prepA = JSON.parse((await execCli(['prepare', 'alpha', 'backend:backend-engineer', `--cwd=${mainRepo}`, '--json'], home)).stdout);
+    const cpA = JSON.parse(
+      (
+        await execCli(
+          [
+            'checkpoint',
+            'alpha',
+            '--summary=Audited checkout',
+            '--loose-end=Add webhook retry backoff',
+            '--area=checkout',
+            `--cwd=${mainRepo}`,
+            '--json',
+          ],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(cpA.ok, true);
+    assert.equal(cpA.checkpoint.checkoutEvidence.branch, 'main');
+    assert.equal(cpA.checkpoint.checkoutEvidence.dirty, true);
+    assert.ok(cpA.checkpoint.checkoutEvidence.commit.length >= 7);
+
+    // Prepare squad in linked worktree B -> sees loose end from worktree A tagged fromOtherCheckout: true!
+    const prepB = JSON.parse(
+      (await execCli(['prepare', 'beta', 'backend:backend-engineer', '--area=checkout', `--cwd=${worktreeB}`, '--json'], home)).stdout,
+    );
+    assert.equal(prepB.squad.projectKey, prepA.squad.projectKey);
+    assert.notEqual(prepB.squad.squadDir, prepA.squad.squadDir);
+    assert.equal(prepB.memoryBrief.looseEnds.length, 1);
+    assert.equal(prepB.memoryBrief.looseEnds[0].text, 'Add webhook retry backoff');
+    assert.equal(prepB.memoryBrief.looseEnds[0].fromOtherCheckout, true);
+
+    // Unrelated folder sees zero loose ends from the Git repo
+    const memOther = JSON.parse((await execCli(['memory', 'show', `--cwd=${unrelatedDir}`, '--json'], home)).stdout);
+    assert.equal(memOther.totalOpenLooseEnds, 0);
+
+    // Non-Git folder move + one-step memory reconnect preserves memory without redirecting live squads
+    const recOld = JSON.parse(
+      (await execCli(['memory', 'loose-end', 'Verify non-git deploy script', `--cwd=${nonGitOld}`, '--json'], home)).stdout,
+    );
+    const oldProjectKey = recOld.projectKey;
+    const prepOld = JSON.parse((await execCli(['prepare', 'legacy', 'backend:backend-engineer', `--cwd=${nonGitOld}`, '--json'], home)).stdout);
+    fs.renameSync(nonGitOld, nonGitMoved);
+
+    const beforeReconnect = JSON.parse((await execCli(['memory', 'show', `--cwd=${nonGitMoved}`, '--json'], home)).stdout);
+    assert.equal(beforeReconnect.totalOpenLooseEnds, 0);
+
+    const recon = JSON.parse(
+      (await execCli(['memory', 'reconnect', oldProjectKey, `--cwd=${nonGitMoved}`, '--json'], home)).stdout,
+    );
+    assert.equal(recon.ok, true);
+    assert.equal(recon.projectKey, oldProjectKey);
+
+    const afterReconnect = JSON.parse((await execCli(['memory', 'show', `--cwd=${nonGitMoved}`, '--json'], home)).stdout);
+    assert.equal(afterReconnect.projectKey, oldProjectKey);
+    assert.equal(afterReconnect.reconnected, true);
+    assert.equal(afterReconnect.totalOpenLooseEnds, 1);
+    assert.equal(afterReconnect.looseEnds[0].text, 'Verify non-git deploy script');
+    // Old squad file remains untouched at its original checkout path
+    assert.equal(fs.existsSync(path.join(prepOld.squad.squadDir, 'squad.json')), true);
+  } finally {
+    if (prevHome === undefined) delete process.env.PI_SQUADS_HOME;
+    else process.env.PI_SQUADS_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.2a: shared cross-checkout peer-claim lock prevents concurrent duplicate UUID bind and parked UUID theft', async () => {
+  const { root, home, wsA, wsB } = makeTempEnv();
+  const sharedUuid = '22222222-2222-4222-8222-222222222222';
+  const parkedUuid = '33333333-3333-4333-8333-333333333333';
+  try {
+    await execCli(['prepare', 'squad-a', 'backend:backend-engineer', `--cwd=${wsA}`, '--json'], home);
+    await execCli(['prepare', 'squad-b', 'backend:backend-engineer', `--cwd=${wsB}`, '--json'], home);
+
+    // Concurrent cross-checkout bind race on the exact same UUID -> strictly 1 winner, 1 rejection
+    const runSub = (squad, ws) =>
+      execFileAsync(process.execPath, [BIN_PATH, 'bind', squad, `backend=${sharedUuid}`, `--cwd=${ws}`, '--json'], {
+        env: { ...process.env, PI_SQUADS_HOME: home },
+      })
+        .then((r) => ({ ok: true, out: JSON.parse(r.stdout) }))
+        .catch((err) => ({ ok: false, out: JSON.parse(err.stdout || '{}') }));
+
+    const [r1, r2] = await Promise.all([runSub('squad-a', wsA), runSub('squad-b', wsB)]);
+    const winners = [r1, r2].filter((r) => r.ok);
+    const losers = [r1, r2].filter((r) => !r.ok);
+    assert.equal(winners.length, 1, 'exactly one concurrent cross-checkout bind must win');
+    assert.equal(losers.length, 1, 'the losing concurrent bind must be rejected');
+    assert.match(losers[0].out.error.message, /already claimed/i);
+
+    // Parked squad (non-retired) STILL blocks another checkout's squad from claiming its UUID
+    await execCli(['prepare', 'parked-one', 'backend:backend-engineer', `--cwd=${wsA}`, '--json'], home);
+    await execCli(['bind', 'parked-one', `backend=${parkedUuid}`, `--cwd=${wsA}`, '--json'], home);
+    const parkRes = JSON.parse((await execCli(['park', 'parked-one', `--cwd=${wsA}`, '--json'], home)).stdout);
+    assert.equal(parkRes.squad.status, 'parked');
+
+    await execCli(['prepare', 'thief', 'backend:backend-engineer', `--cwd=${wsB}`, '--json'], home);
+    const stealRes = await execCli(['bind', 'thief', `backend=${parkedUuid}`, `--cwd=${wsB}`, '--json'], home);
+    assert.equal(stealRes.code, 1);
+    assert.match(stealRes.stdout, /already claimed.*parked-one/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.2a: full Continuity Loop — frozen brief, Checkpoint, replacement seat, Work-Aware Finish, partial retry, read-only archive', async () => {
+  const { root, home, wsA: ws } = makeTempEnv();
+  const selfId = '11111111-1111-4111-8111-111111111111';
+  const otherBoss = '99999999-9999-4999-8999-999999999999';
+  const uBackend = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+  const uDesigner = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
+  const uReviewer = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc3';
+  const uForeign = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd4';
+
+  const fakeComms = path.join(root, 'fake-pi-comms');
+  fs.writeFileSync(
+    fakeComms,
+    `#!/usr/bin/env node
+console.log(JSON.stringify({
+  ok: true,
+  brokerOnline: true,
+  peers: [
+    { id: ${JSON.stringify(uBackend)}, name: 'checkout.backend', runtime: 'pi', status: 'online', busy: true, ownerId: ${JSON.stringify(selfId)}, ownerName: 'Main', ownerAlive: true },
+    { id: ${JSON.stringify(uDesigner)}, name: 'checkout.designer', runtime: 'agy', status: 'online', busy: false, ownerId: ${JSON.stringify(selfId)}, ownerName: 'Main', ownerAlive: true },
+    { id: ${JSON.stringify(uReviewer)}, name: 'checkout.reviewer', runtime: 'pi', status: 'offline', busy: false, ownerId: ${JSON.stringify(selfId)}, ownerName: 'Main', ownerAlive: true },
+    { id: ${JSON.stringify(uForeign)}, name: 'checkout.ops', runtime: 'pi', status: 'online', busy: false, ownerId: ${JSON.stringify(otherBoss)}, ownerName: 'OtherChat', ownerAlive: true },
+  ],
+  leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
+}));
+`,
+    'utf8',
+  );
+  fs.chmodSync(fakeComms, 0o755);
+
+  const prevCommsBin = process.env.PI_COMMS_BIN;
+  process.env.PI_COMMS_BIN = fakeComms;
+  try {
+    // 1. Prepare writes BOTH frozen members/<role>.brief.md AND writable members/<role>.md
+    const prep = JSON.parse(
+      (
+        await execCli(
+          [
+            'prepare',
+            'checkout',
+            'backend:backend-engineer',
+            'designer:product-designer',
+            '--goal=Redesign checkout',
+            '--area=checkout',
+            '--done-when=Tests green and API audited',
+            `--cwd=${ws}`,
+            '--json',
+          ],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(prep.ok, true);
+    assert.equal(prep.squad.schema, 2);
+    assert.ok(prep.squad.missionId);
+    const backendSeat = prep.squad.seats.find((s) => s.role === 'backend');
+    assert.ok(backendSeat.briefPath.endsWith(path.join('members', 'backend.md')));
+    assert.ok(backendSeat.frozenBriefPath.endsWith(path.join('members', 'backend.brief.md')));
+    assert.equal(fs.existsSync(backendSeat.briefPath), true);
+    assert.equal(fs.existsSync(backendSeat.frozenBriefPath), true);
+    assert.match(fs.readFileSync(backendSeat.frozenBriefPath, 'utf8'), /Frozen Launch Brief/);
+    assert.match(fs.readFileSync(backendSeat.briefPath, 'utf8'), /Personal Notebook/);
+
+    await execCli(['bind', 'checkout', `backend=${uBackend}`, `designer=${uDesigner}`, `--cwd=${ws}`, '--json'], home);
+
+    // 2. Checkpoint: keeps windows open (nextAction: 'continue'), records loose end, builds replacementBriefText
+    const cp = JSON.parse(
+      (
+        await execCli(
+          [
+            'checkpoint',
+            'checkout',
+            '--summary=API audit done; UI copy pending',
+            '--done=Audited payment endpoints',
+            '--in-progress=Drafting error states',
+            '--loose-end=Add idempotency key test for retries',
+            '--area=checkout',
+            `--cwd=${ws}`,
+            '--json',
+          ],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(cp.ok, true);
+    assert.equal(cp.nextAction, 'continue');
+    assert.equal(cp.squad.status, 'active');
+    assert.equal(fs.existsSync(cp.checkpoint.filePath), true);
+    assert.equal(cp.checkpoint.looseEnds.length, 1);
+    assert.equal(cp.checkpoint.looseEnds[0].id, 'LE-001');
+    assert.match(cp.replacementBriefText, /API audit done; UI copy pending/);
+    assert.match(cp.replacementBriefText, /CP-001/);
+    assert.match(fs.readFileSync(cp.checkpoint.filePath, 'utf8'), /LE-001/);
+
+    // 3. Add replacement / reviewer seat -> automatically receives latestCheckpoint replacement brief!
+    const added = JSON.parse(
+      (await execCli(['add', 'checkout', 'security-reviewer', '--role=reviewer', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(added.ok, true);
+    assert.match(added.spawnSpec.kickoffText, /Checkpoint/i);
+    assert.match(added.spawnSpec.kickoffText, /API audit done; UI copy pending/);
+
+    // Also add a foreign-owned seat to prove finish --preview flags foreign ownership
+    await execCli(['add', 'checkout', 'devops-engineer', '--role=ops', `--cwd=${ws}`, '--json'], home);
+    await execCli(['bind', 'checkout', `reviewer=${uReviewer}`, `ops=${uForeign}`, `--cwd=${ws}`, '--json'], home);
+
+    // 4. Work-Aware Finish Preview flags busy, unconfirmed, foreign, and already-closed accurately
+    const prev = JSON.parse(
+      (await execCli(['finish', 'checkout', '--preview', `--caller-id=${selfId}`, `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(prev.ok, true);
+    assert.equal(prev.busySeats.length, 1);
+    assert.equal(prev.busySeats[0].role, 'backend');
+    assert.equal(prev.unconfirmedSeats.length, 1); // designer is idle/open without confirmed handback
+    assert.equal(prev.unconfirmedSeats[0].role, 'designer');
+    assert.equal(prev.foreignSeats.length, 1);
+    assert.equal(prev.foreignSeats[0].role, 'ops');
+    assert.equal(prev.alreadyClosedSeats.length, 1);
+    assert.equal(prev.alreadyClosedSeats[0].role, 'reviewer');
+    assert.deepEqual(
+      prev.seatsToStop.map((s) => s.role).sort(),
+      ['backend', 'designer'],
+      'already-closed reviewer and foreign ops must not be in seatsToStop',
+    );
+    assert.ok(prev.warnings.some((w) => /still working/i.test(w)));
+    assert.ok(prev.warnings.some((w) => /open under OtherChat/i.test(w)));
+
+    // 5. Begin Finish -> seals CLOSEOUT.md + syncs loose end + opt-in lesson BEFORE stops
+    const fin1 = JSON.parse(
+      (
+        await execCli(
+          [
+            'finish',
+            'checkout',
+            '--outcome=met',
+            '--summary=Checkout redesign ready to ship',
+            '--change=Updated payment retry logic',
+            '--loose-end=Remove legacy checkout feature flag after rollout',
+            '--lesson=Always include idempotency keys on payment retries',
+            '--area=checkout',
+            `--caller-id=${selfId}`,
+            `--cwd=${ws}`,
+            '--json',
+          ],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(fin1.ok, true);
+    assert.equal(fin1.resumedRetry, false);
+    assert.equal(fin1.squad.status, 'closeout_incomplete');
+    assert.equal(fin1.closeout.workOutcome, 'met');
+    assert.equal(fin1.closeout.closureState, 'incomplete');
+    assert.equal(fs.existsSync(fin1.closeout.filePath), true);
+    assert.equal(fin1.looseEndResult.recorded.length, 1);
+    assert.equal(fin1.lessonResult.recorded.length, 1);
+    assert.deepEqual(
+      fin1.seatsToStop.map((s) => s.role).sort(),
+      ['backend', 'designer'],
+    );
+
+    // 6. Partial finish-confirm -> backend closed, designer failed -> stays closeout_incomplete with ONLY designer remaining
+    const conf1 = JSON.parse(
+      (await execCli(['finish-confirm', 'checkout', 'backend=closed', 'designer=failed', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(conf1.ok, true);
+    assert.equal(conf1.complete, false);
+    assert.equal(conf1.squad.status, 'closeout_incomplete');
+    assert.equal(conf1.remainingStops.length, 1);
+    assert.equal(conf1.remainingStops[0].role, 'designer');
+
+    // 7. Retry finish -> idempotent: same closeoutId, ONLY designer in seatsToStop, zero duplicate loose ends or lessons!
+    const finRetry = JSON.parse(
+      (
+        await execCli(
+          [
+            'finish',
+            'checkout',
+            '--outcome=met',
+            '--summary=Checkout redesign ready to ship',
+            '--loose-end=Remove legacy checkout feature flag after rollout',
+            '--lesson=Always include idempotency keys on payment retries',
+            '--area=checkout',
+            `--caller-id=${selfId}`,
+            `--cwd=${ws}`,
+            '--json',
+          ],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(finRetry.ok, true);
+    assert.equal(finRetry.resumedRetry, true);
+    assert.equal(finRetry.closeout.closeoutId, fin1.closeout.closeoutId);
+    assert.deepEqual(finRetry.seatsToStop.map((s) => s.role), ['designer']);
+
+    // 8. Final finish-confirm -> transitions to archived read-only 'finished'
+    const conf2 = JSON.parse(
+      (await execCli(['finish-confirm', 'checkout', 'designer=closed', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(conf2.ok, true);
+    assert.equal(conf2.complete, true);
+    assert.equal(conf2.squad.status, 'finished');
+    assert.equal(conf2.closeout.closureState, 'complete');
+
+    // 9. Finished squad rejects further mutations (read-only archive)
+    const badCp = await execCli(['checkpoint', 'checkout', '--summary=late', `--cwd=${ws}`, '--json'], home);
+    assert.equal(badCp.code, 1);
+    assert.match(badCp.stdout, /archived read-only/i);
+    const badAdd = await execCli(['add', 'checkout', 'frontend-engineer', `--cwd=${ws}`, '--json'], home);
+    assert.equal(badAdd.code, 1);
+    assert.match(badAdd.stdout, /archived read-only/i);
+
+    // 10. Next squad prepared in this project sees each loose end EXACTLY ONCE + the approved lesson
+    const nextPrep = JSON.parse(
+      (await execCli(['prepare', 'checkout-v2', 'backend:backend-engineer', '--area=checkout', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(nextPrep.ok, true);
+    const flagMatches = nextPrep.memoryBrief.looseEnds.filter((l) => /legacy checkout feature flag/i.test(l.text));
+    assert.equal(flagMatches.length, 1, 'retry must never duplicate loose ends');
+    assert.equal(nextPrep.memoryBrief.totalOpenLooseEnds, 2); // LE-001 from checkpoint + LE-002 from finish
+    assert.equal(nextPrep.memoryBrief.lessons.length, 1);
+    assert.match(nextPrep.memoryBrief.lessons[0].text, /idempotency keys/i);
+  } finally {
+    if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
+    else process.env.PI_COMMS_BIN = prevCommsBin;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.2a: Part 5 memory enforces zero-resurrection loose ends, lesson replace/retire, and bounded area-ranked retrieval', async () => {
+  const { root, home, wsA: ws } = makeTempEnv();
+  const prevHome = process.env.PI_SQUADS_HOME;
+  process.env.PI_SQUADS_HOME = home;
+  try {
+    // 1. Record a loose end with an explicit sourceCandidateKey, resolve it as done, then replay -> NEVER resurrects!
+    const first = recordLooseEnds({
+      cwd: ws,
+      items: [{ text: 'Add rate-limit alert', area: 'checkout', sourceCandidateKey: 'mission-1:le-rate' }],
+      source: { type: 'checkpoint', squad: 'alpha' },
+    });
+    assert.equal(first.recorded.length, 1);
+    const leId = first.recorded[0].id;
+    assert.equal(leId, 'LE-001');
+
+    const resolved = JSON.parse(
+      (await execCli(['memory', 'resolve', leId, '--status=done', '--note=Shipped in PR 12', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.looseEnd.status, 'done');
+
+    const replay = recordLooseEnds({
+      cwd: ws,
+      items: [{ text: 'Add rate-limit alert', area: 'checkout', sourceCandidateKey: 'mission-1:le-rate' }],
+      source: { type: 'closeout', squad: 'alpha' },
+    });
+    assert.equal(replay.recorded.length, 0);
+    assert.equal(replay.updated.length, 0);
+    assert.equal(replay.skippedClosed.length, 1);
+    assert.equal(replay.skippedClosed[0].status, 'done');
+
+    // 2. Bounded retrieval across multiple areas + area counts
+    for (let i = 1; i <= 4; i += 1) {
+      await execCli(['memory', 'loose-end', `Checkout follow-up ${i}`, '--area=checkout', `--cwd=${ws}`, '--json'], home);
+    }
+    for (let i = 1; i <= 3; i += 1) {
+      await execCli(['memory', 'loose-end', `Auth follow-up ${i}`, '--area=auth', `--cwd=${ws}`, '--json'], home);
+    }
+
+    const q = queryProjectMemory({ cwd: ws, area: 'checkout', maxLooseEndsShown: 2, maxLessonsShown: 2 });
+    assert.equal(q.totalOpenLooseEnds, 7);
+    assert.equal(q.looseEnds.length, 2);
+    assert.ok(q.looseEnds.every((l) => l.area === 'checkout'), 'exact area must rank first');
+    assert.equal(q.hiddenMatchingLooseEndsCount, 2);
+    assert.equal(q.otherAreasOpenCount, 3);
+    assert.equal(q.openCountsByArea.checkout, 4);
+    assert.equal(q.openCountsByArea.auth, 3);
+
+    // 3. Approved lessons: replace and retire exclude outdated lessons from retrieval
+    const ls1 = JSON.parse(
+      (await execCli(['memory', 'lesson', 'Old retry rule', '--area=checkout', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    const ls2 = JSON.parse(
+      (await execCli(['memory', 'lesson', 'Whole-project rule', '--area=general', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    const ls3 = JSON.parse(
+      (await execCli(['memory', 'lesson', 'Auth token rule', '--area=auth', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    const rep = JSON.parse(
+      (
+        await execCli(
+          ['memory', 'replace-lesson', ls1.recorded[0].id, 'New backoff retry rule', '--area=checkout', `--cwd=${ws}`, '--json'],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(rep.ok, true);
+    assert.equal(rep.replaced.status, 'superseded');
+    assert.equal(rep.lesson.text, 'New backoff retry rule');
+
+    const ret = JSON.parse(
+      (await execCli(['memory', 'retire-lesson', ls3.recorded[0].id, '--reason=Obsolete', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(ret.ok, true);
+    assert.equal(ret.lesson.status, 'retired');
+
+    const qLessons = queryProjectMemory({ cwd: ws, area: 'checkout', maxLessonsShown: 5 });
+    assert.equal(qLessons.totalActiveLessons, 2);
+    assert.equal(qLessons.lessons[0].text, 'New backoff retry rule', 'exact-area lesson must rank before general');
+    assert.equal(qLessons.lessons[1].text, 'Whole-project rule');
+    assert.ok(!qLessons.lessons.some((l) => l.text === 'Old retry rule' || l.text === 'Auth token rule'));
+    assert.ok(ls2.recorded[0].id);
+  } finally {
+    if (prevHome === undefined) delete process.env.PI_SQUADS_HOME;
+    else process.env.PI_SQUADS_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.2a: unified Work + Window reconciliation matches across status CLI and admin Dashboard', async () => {
+  const { root, home, wsA: ws } = makeTempEnv();
+  const selfId = '11111111-1111-4111-8111-111111111111';
+  const otherBoss = '88888888-8888-4888-8888-888888888888';
+  const uMine = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1';
+  const uForeign = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2';
+  const uMissing = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee3';
+
+  const fakeComms = path.join(root, 'fake-pi-comms');
+  fs.writeFileSync(
+    fakeComms,
+    `#!/usr/bin/env node
+console.log(JSON.stringify({
+  ok: true,
+  brokerOnline: true,
+  peers: [
+    { id: ${JSON.stringify(uMine)}, name: 'sync-team.backend', runtime: 'pi', status: 'online', busy: true, ownerId: ${JSON.stringify(selfId)}, ownerName: 'Main', ownerAlive: true },
+    { id: ${JSON.stringify(uForeign)}, name: 'sync-team.designer', runtime: 'agy', status: 'online', busy: false, ownerId: ${JSON.stringify(otherBoss)}, ownerName: 'OtherBoss', ownerAlive: true },
+  ],
+  leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
+}));
+`,
+    'utf8',
+  );
+  fs.chmodSync(fakeComms, 0o755);
+
+  const prevCommsBin = process.env.PI_COMMS_BIN;
+  process.env.PI_COMMS_BIN = fakeComms;
+  try {
+    await execCli(
+      ['prepare', 'sync-team', 'backend:backend-engineer', 'designer:product-designer', 'devops:devops-engineer', `--cwd=${ws}`, '--json'],
+      home,
+    );
+    await execCli(
+      ['bind', 'sync-team', `backend=${uMine}`, `designer=${uForeign}`, `devops=${uMissing}`, `--cwd=${ws}`, '--json'],
+      home,
+    );
+    await execCli(['memory', 'loose-end', 'Follow up on rollout alert', `--cwd=${ws}`, '--json'], home);
+
+    const statusJson = JSON.parse(
+      (await execCli(['status', 'sync-team', `--caller-id=${selfId}`, `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    const adminJson = JSON.parse(
+      (await execCli(['admin', 'squads', `--caller-id=${selfId}`, `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    const adminSquad = adminJson.squads.find((s) => s.name === 'sync-team');
+
+    assert.equal(statusJson.workSummary, adminSquad.workSummary);
+    assert.equal(statusJson.windowSummary, adminSquad.windowSummary);
+    assert.equal(statusJson.squad.seats.find((s) => s.role === 'backend').liveState, 'online_mine');
+    assert.equal(statusJson.squad.seats.find((s) => s.role === 'backend').busy, true);
+    assert.equal(statusJson.squad.seats.find((s) => s.role === 'designer').liveState, 'online_other');
+    assert.equal(statusJson.squad.seats.find((s) => s.role === 'devops').liveState, 'missing');
+
+    const adminCard = (await execCli(['admin', 'squads', `--caller-id=${selfId}`, `--cwd=${ws}`], home)).stdout;
+    assert.match(adminCard, /Memory:.*1 open loose end/);
+    assert.match(adminCard, /Windows:/);
+    assert.match(adminCard, /Working/);
+    assert.match(adminCard, /By OtherBoss/);
+    assert.match(adminCard, /Missing/);
+  } finally {
+    if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
+    else process.env.PI_COMMS_BIN = prevCommsBin;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('v0.2a review regressions: unscoped finish, managed-offline disconnected, immutable archive, area inheritance, memory IDs & plan retries', async () => {
+  const { root, home, wsA: ws } = makeTempEnv();
+  const uLive = 'f1111111-1111-4111-8111-111111111111';
+  const uDisc = 'f2222222-2222-4222-8222-222222222222';
+  const uSaved = 'f3333333-3333-4333-8333-333333333333';
+
+  // Mimic real pi-comms v0.6.1 output when --caller-id is omitted (ownership:"other", no busy field, managed:true on offline = disconnected)
+  const fakeComms = path.join(root, 'fake-pi-comms-v061');
+  fs.writeFileSync(
+    fakeComms,
+    `#!/usr/bin/env node
+console.log(JSON.stringify({
+  ok: true,
+  brokerOnline: true,
+  peers: [
+    { id: ${JSON.stringify(uLive)}, name: 'reg.backend', runtime: 'pi', status: 'online', managed: true, ownership: 'other', ownerId: '00000000-0000-4000-8000-000000000001', ownerName: 'Main' },
+    { id: ${JSON.stringify(uDisc)}, name: 'reg.designer', runtime: 'pi', status: 'offline', managed: true, ownership: 'other' },
+    { id: ${JSON.stringify(uSaved)}, name: 'reg.devops', runtime: 'pi', status: 'offline', managed: false, ownership: 'other' },
+  ],
+  leftoverSummary: { orphanedLiveCount: 0, staleDeadCount: 0, brokenLinkCount: 0 },
+}));
+`,
+    'utf8',
+  );
+  fs.chmodSync(fakeComms, 0o755);
+
+  const prevCommsBin = process.env.PI_COMMS_BIN;
+  const prevHome = process.env.PI_SQUADS_HOME;
+  process.env.PI_COMMS_BIN = fakeComms;
+  process.env.PI_SQUADS_HOME = home;
+  try {
+    await execCli(
+      ['prepare', 'reg', 'backend:backend-engineer', 'designer:product-designer', 'devops:devops-engineer', '--area=billing', `--cwd=${ws}`, '--json'],
+      home,
+    );
+    await execCli(['bind', 'reg', `backend=${uLive}`, `designer=${uDisc}`, `devops=${uSaved}`, `--cwd=${ws}`, '--json'], home);
+
+    // 1. Checkpoint without --area inherits squad.area ('billing') and stores openQuestions for post-checkpoint add
+    const cp = JSON.parse(
+      (
+        await execCli(
+          ['checkpoint', 'reg', '--summary=Midway', '--question=Check tax rounding?', '--loose-end=Verify invoice PDF', `--cwd=${ws}`, '--json'],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(cp.checkpoint.looseEnds[0].area, 'billing');
+
+    const added = JSON.parse((await execCli(['add', 'reg', 'security-reviewer', '--role=qa', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.match(added.spawnSpec.kickoffText, /Frozen Role Brief/);
+    assert.match(added.spawnSpec.kickoffText, /Personal Notebook/);
+    assert.match(added.spawnSpec.kickoffText, /Check tax rounding\?/);
+
+    // 2. Partial park --plan retry skips already-parked seats
+    await execCli(['receipts', 'reg', '--op=park', 'backend=closed', 'designer=failed', `--cwd=${ws}`, '--json'], home);
+    const parkRetry = JSON.parse((await execCli(['park', 'reg', '--plan', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.ok(!parkRetry.seatsToStop.some((s) => s.role === 'backend'), 'already-parked seat must not repeat in park --plan');
+    assert.ok(parkRetry.seatsToStop.some((s) => s.role === 'designer'), 'failed seat must remain in park --plan');
+
+    // 3. Unscoped finish (no --caller-id) STILL stops online_open (backend) AND managed-offline disconnected (designer), skipping only saved_offline (devops)
+    const fin = JSON.parse(
+      (await execCli(['finish', 'reg', '--outcome=met', '--summary=Done', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(fin.squad.status, 'closeout_incomplete');
+    assert.deepEqual(
+      fin.seatsToStop.map((s) => s.role).sort(),
+      ['backend', 'designer'],
+      'online_open and managed-offline disconnected seats must both be stopped',
+    );
+
+    // Complete finish -> finished archive is immutable against late finish-confirm failure & log append
+    const confDone = JSON.parse(
+      (await execCli(['finish-confirm', 'reg', 'backend=closed', 'designer=closed', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(confDone.squad.status, 'finished');
+    const lateFail = JSON.parse(
+      (await execCli(['finish-confirm', 'reg', 'backend=failed', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(lateFail.alreadyFinished, true);
+    assert.equal(lateFail.squad.status, 'finished');
+    const badLog = await execCli(['log', 'reg', '--text=late note', `--cwd=${ws}`, '--json'], home);
+    assert.equal(badLog.code, 1);
+
+    // 4. Closed seats render as Closed (not Status unknown) in admin squads
+    const adminCard = (await execCli(['admin', 'squads', `--cwd=${ws}`], home)).stdout;
+    assert.match(adminCard, /✓ Closed/);
+    assert.doesNotMatch(adminCard, /\? Status unknown/);
+
+    // 5. Memory permanent IDs, terminal immutability, and guarded lesson replacement
+    const explicit = recordLooseEnds({
+      cwd: ws,
+      items: [{ id: 'LE-005', text: 'Explicit ID item', area: 'billing' }],
+      source: { type: 'direct' },
+    });
+    assert.equal(explicit.recorded[0].id, 'LE-005');
+    const autoNext = recordLooseEnds({
+      cwd: ws,
+      items: [{ text: 'Auto next item', area: 'billing' }],
+      source: { type: 'direct' },
+    });
+    assert.equal(autoNext.recorded[0].id, 'LE-006', 'auto ID must never collide with higher explicit ID');
+
+    // Terminal done -> dropped stays done unchanged
+    await execCli(['memory', 'resolve', 'LE-005', '--status=done', '--note=Original done note', `--cwd=${ws}`, '--json'], home);
+    const secondResolve = JSON.parse(
+      (await execCli(['memory', 'resolve', 'LE-005', '--status=dropped', '--note=Overwrite attempt', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(secondResolve.alreadyClosed, true);
+    assert.equal(secondResolve.looseEnd.status, 'done');
+    assert.equal(secondResolve.looseEnd.resolutionNote, 'Original done note');
+
+    // Replacing a superseded lesson with different text fails instead of spawning duplicate active successors
+    const ls = JSON.parse((await execCli(['memory', 'lesson', 'Rule v1', '--area=billing', `--cwd=${ws}`, '--json'], home)).stdout);
+    const rep1 = JSON.parse(
+      (await execCli(['memory', 'replace-lesson', ls.recorded[0].id, 'Rule v2', '--area=billing', `--cwd=${ws}`, '--json'], home)).stdout,
+    );
+    assert.equal(rep1.ok, true);
+    const rep2Bad = await execCli(['memory', 'replace-lesson', ls.recorded[0].id, 'Rule v3', '--area=billing', `--cwd=${ws}`, '--json'], home);
+    assert.equal(rep2Bad.code, 1);
+    assert.match(rep2Bad.stdout, /already superseded/i);
+  } finally {
+    if (prevCommsBin === undefined) delete process.env.PI_COMMS_BIN;
+    else process.env.PI_COMMS_BIN = prevCommsBin;
+    if (prevHome === undefined) delete process.env.PI_SQUADS_HOME;
+    else process.env.PI_SQUADS_HOME = prevHome;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

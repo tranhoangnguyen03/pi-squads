@@ -5,8 +5,9 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { listExperts } from './experts.mjs';
 import { listFormations } from './formations.mjs';
-import { canonicalizeWorkspace, getSquadsHome } from './paths.mjs';
-import { listSquads } from './squad-store.mjs';
+import { queryProjectMemory } from './memory.mjs';
+import { canonicalizeWorkspace, getSquadsHome, resolveProjectIdentity } from './paths.mjs';
+import { listSquads, reconcileSquadStatus } from './squad-store.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -54,6 +55,22 @@ export const GUIDE_DATA = {
       meaning: 'Reopen those exact saved windows days later with their memory and approvals intact.',
     },
     {
+      term: 'Checkpoint',
+      meaning: 'Save a mid-mission milestone snapshot (what is done, branch/commit, open loose ends) while keeping windows open.',
+    },
+    {
+      term: 'Finish',
+      meaning: 'Close a completed mission cleanly: check busy/shared windows first, seal the closeout summary, save loose ends & approved lessons to project memory, then archive read-only.',
+    },
+    {
+      term: 'Loose End',
+      meaning: 'A deliberate follow-up item saved in your project memory (never silently resurrected once marked done or dropped).',
+    },
+    {
+      term: 'Project Memory',
+      meaning: 'Private per-project notebook of open loose ends and approved lessons—shared across linked Git worktrees of the same repo, never mixed across different projects.',
+    },
+    {
       term: 'Approval',
       meaning: 'Permission to talk. Owning a teammate (by opening or taking it over) approves chat automatically unless you explicitly revoked it.',
     },
@@ -73,8 +90,8 @@ export const GUIDE_DATA = {
   quickStart: [
     `30-second test: "${STARTER_PROMPT}"`,
     'Start a team: "Assemble a squad called demo with a Product Designer and Backend Engineer."',
-    'Work in parallel: "Have Designer sketch the flow and Backend audit the API."',
-    'Wrap up & return: "Park demo" — then days later: "Regroup demo; today we build promo codes."',
+    'Work & checkpoint: "Save a checkpoint for demo" (keeps windows open and ready for swaps).',
+    'Pause or finish: "Park demo" for tomorrow, or "Finish demo" when the mission is done.',
   ],
   cheatSheet: [
     { goal: 'Open this Captain\'s View', say: '"Show my squads, experts, and guide"', shortcut: '/squads (Pi modal · Antigravity snapshot)' },
@@ -83,6 +100,9 @@ export const GUIDE_DATA = {
     { goal: 'Open one quick helper', say: '"Open a Pi reviewer in this folder"', shortcut: 'pi-comms windows spawn' },
     { goal: 'Send parallel work', say: '"Have Designer sketch X and Backend audit Y"', shortcut: '(Main stays free to chat)' },
     { goal: 'Steer one teammate', say: 'Click their terminal window and type directly', shortcut: '(They update Main)' },
+    { goal: 'Save mid-mission progress', say: '"Checkpoint checkout — API done, UI left"', shortcut: 'pi-squads checkpoint checkout ...' },
+    { goal: 'Finish a completed mission', say: '"Finish checkout and bank the retry lesson"', shortcut: 'pi-squads finish checkout --preview' },
+    { goal: 'Review project loose ends & lessons', say: '"Show open loose ends for this project"', shortcut: 'pi-squads memory show' },
     { goal: 'Take over a leftover or other chat\'s teammate', say: '"Take over yesterday\'s checkout squad" or "Take over helper from Chat A"', shortcut: 'Ask Main (or Pi /squads → Windows)' },
     { goal: 'Clean up leftover windows', say: '"Clean up leftover windows"', shortcut: 'Ask Main · Pi /squads → c · pi-comms cleanup' },
     { goal: 'Wrap up for the day', say: '"Park checkout"', shortcut: 'pi-squads park checkout' },
@@ -558,35 +578,57 @@ function loadDetailedSquads({ cwd, all }) {
   return detailed;
 }
 
-function assembleSnapshot({ cwd, all, windowsInfo }) {
+function assembleSnapshot({ cwd, all, windowsInfo, callerId, env = process.env }) {
   const canonicalCwd = canonicalizeWorkspace(cwd);
+  const projectIdentity = resolveProjectIdentity(canonicalCwd, env);
+  const projectMemory = queryProjectMemory({ cwd: canonicalCwd, env });
   const squads = loadDetailedSquads({ cwd: canonicalCwd, all });
   const allSquads = all ? squads : loadDetailedSquads({ cwd: canonicalCwd, all: true });
   const experts = listExperts(canonicalCwd);
   const formations = listFormations(canonicalCwd);
 
-  const windowById = new Map(windowsInfo.peers.map((p) => [p.id, p]));
-  const discoveryFailed = Boolean(windowsInfo.error);
   const seatOwnerByPeerId = new Map();
   for (const sq of allSquads) {
+    if (sq.status === 'finished' || sq.closeout?.closureState === 'complete') continue;
     for (const seat of sq.seats) {
-      if (seat.peerId && seat.state !== 'retired') {
+      if (seat.peerId && seat.state !== 'retired' && seat.state !== 'closed') {
         seatOwnerByPeerId.set(seat.peerId, { squad: sq.name, squadDir: sq.squadDir, role: seat.role });
       }
     }
   }
 
-  const enrichedSquads = squads.map((sq) => ({
-    ...sq,
-    seats: sq.seats.map((seat) => {
-      const live = seat.peerId ? windowById.get(seat.peerId) : undefined;
-      return {
+  const enrichedSquads = squads.map((sq) => {
+    const rec = reconcileSquadStatus({ squad: sq, windowsInfo, callerId });
+    return {
+      ...sq,
+      windowSummary: rec.windowSummary,
+      workSummary: rec.workSummary,
+      exceptions: rec.exceptions,
+      seats: rec.seats.map((seat) => ({
         ...seat,
-        liveStatus: live?.status || (!seat.peerId ? 'unbound' : discoveryFailed ? 'unknown' : 'offline'),
-        liveManaged: Boolean(live?.managed),
-      };
-    }),
-  }));
+        liveStatus:
+          seat.liveState === 'online_mine' ||
+          seat.liveState === 'online_open' ||
+          seat.liveState === 'online_other' ||
+          seat.liveState === 'online_orphan'
+            ? 'online'
+            : seat.liveState === 'closed'
+              ? 'closed'
+              : seat.liveState === 'retired'
+                ? 'retired'
+                : seat.liveState === 'saved_offline'
+                  ? 'offline'
+                  : seat.liveState === 'missing'
+                    ? 'missing'
+                    : seat.liveState === 'disconnected'
+                      ? 'disconnected'
+                      : seat.liveState === 'unbound'
+                        ? 'unbound'
+                        : 'unknown',
+        liveManaged: Boolean(seat.livePeer?.managed),
+      })),
+    };
+  });
 
   const enrichedWindows = windowsInfo.peers.map((w) => {
     const owner = seatOwnerByPeerId.get(w.id);
@@ -601,8 +643,10 @@ function assembleSnapshot({ cwd, all, windowsInfo }) {
   return {
     workspace: canonicalCwd,
     projectName: path.basename(canonicalCwd) || canonicalCwd,
+    projectKey: projectIdentity.projectKey,
+    projectMemory,
     allProjects: Boolean(all),
-    squadsHome: getSquadsHome(),
+    squadsHome: getSquadsHome(env),
     squads: enrichedSquads,
     experts: experts.map(({ body, ...meta }) => meta),
     formations,
@@ -618,12 +662,12 @@ function assembleSnapshot({ cwd, all, windowsInfo }) {
 }
 
 export function buildAdminSnapshot({ cwd = process.cwd(), all = false, env = process.env, callerId } = {}) {
-  return assembleSnapshot({ cwd, all, windowsInfo: queryCommsWindows(env, { callerId }) });
+  return assembleSnapshot({ cwd, all, windowsInfo: queryCommsWindows(env, { callerId }), callerId, env });
 }
 
 export async function buildAdminSnapshotAsync({ cwd = process.cwd(), all = false, env = process.env, signal, callerId } = {}) {
   const windowsInfo = await queryCommsWindowsAsync(env, signal, { callerId });
-  return assembleSnapshot({ cwd, all, windowsInfo });
+  return assembleSnapshot({ cwd, all, windowsInfo, callerId, env });
 }
 
 export function renderSquadsTab(snapshot, { interactive = false } = {}) {
@@ -638,6 +682,11 @@ export function renderSquadsTab(snapshot, { interactive = false } = {}) {
     boxSep(),
   ];
 
+  if (!snapshot.allProjects && snapshot.projectMemory && (snapshot.projectMemory.totalOpenLooseEnds > 0 || snapshot.projectMemory.totalActiveLessons > 0)) {
+    lines.push(boxLine(`Memory: ${snapshot.projectMemory.summary}`));
+    lines.push(boxSep());
+  }
+
   if (snapshot.squads.length === 0) {
     lines.push(boxLine('No squads yet in this project.'));
     lines.push(boxLine(''));
@@ -650,35 +699,63 @@ export function renderSquadsTab(snapshot, { interactive = false } = {}) {
     lines.push(boxLine('  "Assemble a squad called demo with Designer and Backend"'));
   } else {
     snapshot.squads.forEach((sq, idx) => {
-      const liveCount = sq.seats.filter((s) => s.state !== 'retired' && s.liveStatus === 'online').length;
+      const liveCount = sq.seats.filter((s) => s.state !== 'retired' && s.state !== 'closed' && s.liveStatus === 'online').length;
       const activeSeats = sq.seats.filter((s) => s.state !== 'retired');
-      const dot = sq.status === 'active' || liveCount > 0 ? '●' : '○';
+      const dot =
+        sq.status === 'finished'
+          ? '✓'
+          : sq.status === 'closeout_incomplete'
+            ? '!'
+            : sq.status === 'active' || liveCount > 0
+              ? '●'
+              : '○';
       const statusLabel =
-        sq.status === 'active'
-          ? `Active · ${liveCount}/${activeSeats.length} online`
-          : sq.status === 'parked'
-            ? `Parked · ${activeSeats.length} saved`
-            : sq.status === 'retired'
-              ? 'Retired'
-              : `Draft · ${activeSeats.length} seats`;
+        sq.status === 'finished'
+          ? `Finished · ${sq.closeout?.workOutcome || 'archived'}`
+          : sq.status === 'closeout_incomplete'
+            ? 'Closeout incomplete'
+            : sq.status === 'active'
+              ? `Active · ${liveCount}/${activeSeats.length} online`
+              : sq.status === 'parked'
+                ? `Parked · ${activeSeats.length} saved`
+                : sq.status === 'retired'
+                  ? 'Retired'
+                  : `Draft · ${activeSeats.length} seats`;
       lines.push(boxLine(`${dot} ${sq.name}  (${statusLabel})`));
       if (snapshot.allProjects) {
-        lines.push(boxLine(`  Folder: ${sq.workspace}`));
+        lines.push(boxLine(`  Checkout: ${sq.workspace}`));
       }
       if (sq.goal) {
         lines.push(boxLine(`  Goal: ${sq.goal}`));
+      }
+      if (sq.windowSummary) {
+        lines.push(boxLine(`  Windows: ${sq.windowSummary}`));
       }
       activeSeats.forEach((seat, seatIdx) => {
         const branch = seatIdx === activeSeats.length - 1 ? '└─' : '├─';
         const app = `[${runtimeLabel(seat.runtime)}]`.padEnd(13);
         const stateText =
-          seat.liveStatus === 'online'
-            ? '● Online'
-            : seat.liveStatus === 'unknown'
-              ? '? Status unknown'
-              : seat.peerId
-                ? '○ Saved offline'
-                : '· Waiting to open';
+          seat.liveState === 'closed' || seat.state === 'closed'
+            ? '✓ Closed'
+            : seat.liveState === 'retired' || seat.state === 'retired'
+              ? '· Retired'
+              : seat.liveState === 'online_mine' || seat.liveState === 'online_open'
+                ? (seat.busy ? '● Working' : '● Online')
+                : seat.liveState === 'online_other'
+                  ? `● By ${seat.ownerName || 'other'}`
+                  : seat.liveState === 'online_orphan'
+                    ? '● No boss'
+                    : seat.liveState === 'disconnected'
+                      ? '! Disconnected'
+                      : seat.liveState === 'missing'
+                        ? '! Missing'
+                        : seat.liveStatus === 'online'
+                          ? '● Online'
+                          : seat.liveStatus === 'unknown'
+                            ? '? Status unknown'
+                            : seat.peerId
+                              ? '○ Saved offline'
+                              : '· Waiting to open';
         lines.push(boxLine(`  ${branch} ${seat.role.padEnd(11)} ${app} ${stateText}`));
       });
       if (idx < snapshot.squads.length - 1) lines.push(boxLine(''));

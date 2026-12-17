@@ -262,7 +262,33 @@ Delivered as a thin **state/brief CLI** (`pi-squads`) plus matching **skill pack
 | **Phase 1** | `pi-squads` | Scaffold `pi-squads`, commit `docs/ARCHITECTURE.md`, build v0.1 pure file/manifest CLI + starter experts + Pi & AGY skills | **Done** |
 | **Phase 2** | `pi-comms` | **`v0.6.0`**: unified `comms_windows` (`Pi↔Pi`, `AGY↔AGY`, `Pi↔AGY`), `pi-comms` CLI, `/comms windows`, runtime badges, MCP `structuredContent` | **Done** (`PR #51`) |
 | **Phase 3** | `pi-squads` | Captain's 4-tab front door (`/squads` floating Pi modal, `/pi-squads:squads`, terminal TUI), Guide & Glossary, custom experts, wired to `comms_windows` | **Done** |
-| **Phase 3.5** | `pi-comms` + `pi-squads` | **`v0.6.1`**: lineage-based squad segregation, ownership-implies-approval, zero-nag `/clear` & `/new` carry-over, Main-guided & `/squads` **Take over** + **Clean up** (with native final approval), and Antigravity subagent hook fix | **In progress / verified locally** |
+| **Phase 3.5** | `pi-comms` + `pi-squads` | **`v0.6.1`**: lineage-based squad segregation, ownership-implies-approval, zero-nag `/clear` & `/new` carry-over, Main-guided & `/squads` **Take over** + **Clean up** (with native final approval), and Antigravity subagent hook fix | **Done** (`PR #52`, published `0.6.1`) |
+| **Phase 4 (`v0.2a`)** | `pi-squads` (zero `pi-comms` changes) | **Continuity & Trust First:** Project Identity vs. Checkout Identity (`--git-common-dir`), shared cross-checkout peer-claim lock, unified Work + Window reconciler, frozen `members/<role>.brief.md` vs. writable notebook, mid-life `checkpoint`, work-aware idempotent `finish` / `finish-confirm`, and Part 5 per-project memory (zero-resurrection Loose Ends + opt-in Lessons) | **Implemented & verified locally** |
+| **Phase 5 (`v0.2b`)** | `pi-squads` | **Richer Specialist Roster (Part 3):** House Playbook, structured partial Project Overrides, custom Team Presets, copied on-demand guides, expanded `doctor` | Planned next |
+
+---
+
+## 5.5 `v0.2a` Continuity & Trust Architecture (Zero Changes to `pi-comms`)
+
+1. **Project Identity vs. Checkout Identity (`src/paths.mjs`):**
+   - **Checkout Identity** (`~/.pi-squads/workspaces/<checkoutKey>/squads/<squadName>`) stays anchored strictly to the canonical working directory (`cwd`) so live squads and windows never jump folders.
+   - **Project Identity** (`~/.pi-squads/projects/<projectKey>/memory/memory.json`) resolves via `git rev-parse --path-format=absolute --git-common-dir` (or canonical path fallback for non-Git folders), plus an explicit `project-links.json` map updated by `pi-squads memory reconnect <projectKey>` if a folder moves. Linked Git worktrees share one Project Memory while tagging cross-checkout evidence (`checkout`, `branch`, `commit`, `dirty`, `fromOtherCheckout`).
+2. **Shared Cross-Checkout Window Reservation (`src/locks.mjs`, `src/squad-store.mjs`):**
+   - Before binding any seat UUID, `pi-squads` acquires `~/.pi-squads/.locks/peer-claims` and scans **all non-retired squads across all checkouts** (both `active` and `parked`), guaranteeing two squads cannot race to bind the same live window.
+   - `park`, `finish`, and `retire` exclude any peer UUID still referenced by another non-retired squad before emitting stop lists.
+3. **Unified Work + Window Reconciliation (`reconcileSquadStatus` in `src/squad-store.mjs`):**
+   - One pure reconciler feeds `pi-squads status`, `pi-squads finish --preview`, `pi-squads admin`, and the Pi `/squads` modal.
+   - Separates `workSummary` from `windowSummary` and classifies each seat honestly: `online_mine` (`idle` / `working`), `online_other`, `online_orphan`, `saved_offline`, `disconnected`, `missing`, `unknown`, `unbound`, `closed`, `retired`.
+4. **Resolve Once, Freeze Once (`src/render.mjs`):**
+   - `prepare` and `add` write an immutable `members/<role>.brief.md` (resolved contract) separately from the writable `members/<role>.md` notebook (`seat.briefPath` stays on `members/<role>.md` for v0.1 compatibility; `seat.frozenBriefPath` points to `members/<role>.brief.md`).
+5. **Checkpoint (`pi-squads checkpoint`) & Work-Aware Finish (`finish` / `finish-confirm`):**
+   - `checkpoint` writes `checkpoints/CP-*.md` with live checkout/branch/commit/dirty evidence, syncs deliberate loose ends into Project Memory, emits `replacementBriefText` (automatically consumed by subsequent `add` seats), and returns `nextAction: "continue"` (never stops windows).
+   - `finish --preview` flags busy, unconfirmed, already-closed, foreign-owned, and shared seats. `finish` seals `artifacts/CLOSEOUT.md` + `closeoutId` and syncs loose ends / opt-in lessons **before** returning `seatsToStop`. `finish-confirm` transitions to read-only `finished` only when all planned stops are verified closed; partial failures hold `closeout_incomplete` so retries close only `remainingStops` without duplicating wrap-up or memory entries.
+6. **Part 5 Per-Project Long-Term Memory (`src/memory.mjs`):**
+   - Strictly per-project (no global general bucket).
+   - **Open Loose Ends (`LE-001`):** idempotent by `sourceCandidateKey`; once `done` or `dropped`, replays skip them (`zero resurrection`).
+   - **Approved Lessons (`LS-001`):** opt-in only, ranked exact-area → whole-project → recency, cleanly replaceable/retirable (`replace-lesson` / `retire-lesson`).
+   - **Bounded Retrieval (`queryProjectMemory`):** wired into `prepare` (`memoryBrief`) with area counts (`openCountsByArea`, `otherAreasOpenCount`) so kickoff briefs stay compact.
 
 ---
 
