@@ -1,6 +1,6 @@
 {
   "name": "pi-squads",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Assemble, park, and regroup teams of AI experts across Pi and Antigravity on top of pi-comms",
   "type": "module",
   "license": "MIT",

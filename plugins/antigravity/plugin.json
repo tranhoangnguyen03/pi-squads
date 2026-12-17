@@ -1,7 +1,7 @@
 {
   "name": "pi-squads",
   "displayName": "Pi Squads",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Assemble, park, and regroup teams of AI experts on top of pi-comms",
   "repository": "https://github.com/tranhoangnguyen03/pi-squads",
   "license": "MIT",
