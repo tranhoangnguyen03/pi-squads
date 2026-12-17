@@ -53,7 +53,7 @@ Always pass `--cwd "<target-workspace>"` if the shell working directory differs 
    pi-squads prepare <squad> <expert...> [--formation <name>] [--goal "<goal>"] [--done-when "<criteria>"] [--out-of-bounds "<exclusions>"] [--area <slug>] [--runtime <pi|agy | role=pi|agy>] --cwd "<workspace>" --json
    ```
    - **Explicit launch rule:** If the user gave an explicit, unambiguous launch order, show the short starting summary (including relevant open loose ends/lessons from `memoryBrief`) and launch immediately—do **not** make them say "go" twice.
-   - **Pause and ask ONLY when something changes the call:** unclear goal/crew, window conflict, or a past loose end from `memoryBrief` that materially affects today's scope.
+   - **Pause and ask ONLY when something changes the call:** unclear goal/crew, non-empty `playbookConflicts` (a House `MUST` rule clash), window conflict, missing/retired specialist, or a past loose end from `memoryBrief` that materially affects today's scope.
 2. For each seat in `spawnSpecs`, call `comms_windows` (**include `"model": "<spec.model>"` only when `spec.model` is present**):
    ```json
    { "action": "spawn", "runtime": "<spec.runtime>", "name": "<spec.peerName>", "cwd": "<spec.cwd>" }

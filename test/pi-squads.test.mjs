@@ -2040,12 +2040,17 @@ test('v0.2b: House Playbook, 4-block frozen brief, partial worktree Project Over
     assert.doesNotMatch(brief, /## Limits & Escalate When/, 'empty replace must remove inherited Limits section completely');
     assert.doesNotMatch(brief, /API Checklist v1/, 'on-demand deeper guide must NOT be preloaded inline');
 
-    // Verify copied guide snapshot is isolated from later global guide edits
+    // Verify copied guide snapshot is per-seat and isolated from later global guide edits AND later addSeat calls!
     const copiedGuide = prep.copiedGuidesByRole.backend[0].copiedPath;
     assert.equal(fs.existsSync(copiedGuide), true);
+    assert.ok(copiedGuide.includes(path.join('guides', 'backend', 'api-checklist.md')));
     assert.ok(brief.includes(copiedGuide));
     fs.writeFileSync(guideFile, '# API Checklist v2 — MUTATED\n', 'utf8');
-    assert.match(fs.readFileSync(copiedGuide, 'utf8'), /API Checklist v1/);
+    const addedSecond = JSON.parse(
+      (await execCli(['add', 'api-revamp', 'backend-engineer', '--role=backend-2', `--cwd=${wtRepo}`, '--json'], home)).stdout,
+    );
+    assert.match(fs.readFileSync(copiedGuide, 'utf8'), /API Checklist v1/, 'adding a later seat must never overwrite earlier seat frozen guide');
+    assert.match(fs.readFileSync(addedSecond.copiedGuides[0].copiedPath, 'utf8'), /API Checklist v2/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -2073,31 +2078,62 @@ console.log(JSON.stringify({ ok: true, brokerOnline: true, peers: [], leftoverSu
     process.env.HOME = root;
     process.env.PI_COMMS_BIN = commsBin;
 
-    // 1. Progressive selection index returns compact pickMe metadata without body
+    // 1. Progressive selection index returns ONLY compact { id, name, pickMe } without body
     const idxRes = JSON.parse((await execCli(['experts', '--index', `--cwd=${ws}`, '--json'], home)).stdout);
     assert.equal(idxRes.ok, true);
     assert.equal(idxRes.experts.length, 6);
     const be = idxRes.experts.find((e) => e.id === 'backend-engineer');
-    assert.equal(be.group, 'engineering');
+    assert.deepEqual(Object.keys(be).sort(), ['id', 'name', 'pickMe']);
+    assert.equal(be.name, 'Backend Engineer');
     assert.match(be.pickMe, /API contracts/i);
-    assert.equal(be.body, undefined);
 
-    // 2. Field tips cap at 5 (bundled backend-engineer starts with 1 tip -> 4 more succeed, 6th hits cap without silent eviction!)
-    for (let i = 1; i <= 4; i += 1) {
+    // 2. Field tips cap at 5 PER SCOPE (5 project tips succeed; 6th hits cap without silent eviction!)
+    for (let i = 1; i <= 5; i += 1) {
       const addRes = await execCli(['add-tip', 'backend-engineer', `Tip number ${i}`, `--cwd=${ws}`, '--json'], home);
       assert.equal(addRes.code, 0, addRes.stdout);
     }
-    const overCap = await execCli(['add-tip', 'backend-engineer', 'Tip number 5 (over cap)', `--cwd=${ws}`, '--json'], home);
+    const overCap = await execCli(['add-tip', 'backend-engineer', 'Tip number 6 (over cap)', `--cwd=${ws}`, '--json'], home);
     assert.equal(overCap.code, 2);
     const overJson = JSON.parse(overCap.stdout);
     assert.equal(overJson.atCap, true);
     assert.equal(overJson.existingTips.length, 5);
 
-    // 3. Custom Team Preset stores pure seat IDs (zero copied prose)
+    // Global tip & retire NEVER leak Project Overrides into ~/.pi-squads/experts/<id>.md!
+    const globalTip = await execCli(['add-tip', 'backend-engineer', 'Global craft tip', '--scope=global', `--cwd=${ws}`, '--json'], home);
+    assert.equal(globalTip.code, 0, globalTip.stdout);
+    const globalFileRaw = fs.readFileSync(path.join(home, 'experts', 'backend-engineer.md'), 'utf8');
+    assert.match(globalFileRaw, /Global craft tip/);
+    assert.doesNotMatch(globalFileRaw, /Tip number 1/, 'project-scoped tips must never leak into global expert file');
+
+    // Repeated override-expert --action add appends instead of overwriting, and switching runtime clears stale model!
+    await execCli(['override-expert', 'devops-engineer', '--section=quality', '--action=add', '--item=Check A', '--runtime=agy', '--model=agy-model', `--cwd=${ws}`, '--json'], home);
+    await execCli(['override-expert', 'devops-engineer', '--section=quality', '--action=add', '--item=Check B', '--runtime=pi', `--cwd=${ws}`, '--json'], home);
+    const devopsExp = JSON.parse((await execCli(['expert', 'devops-engineer', `--cwd=${ws}`, '--json'], home)).stdout).expert;
+    assert.ok(devopsExp.sections.quality.includes('Check A') && devopsExp.sections.quality.includes('Check B'), 'repeated add must append');
+    assert.equal(devopsExp.runtime, 'pi');
+    assert.equal(devopsExp.model, undefined, 'switching override runtime without new model must clear stale model');
+
+    // Retiring a workspace-scoped expert actually retires it!
+    await execCli(['create-expert', 'local-bot', '--title=Local Bot', '--runtime=pi', '--workspace', `--cwd=${ws}`, '--json'], home);
+    await execCli(['retire-expert', 'local-bot', `--cwd=${ws}`, '--json'], home);
+    const afterRetWs = JSON.parse((await execCli(['experts', `--cwd=${ws}`, '--json'], home)).stdout);
+    assert.ok(!afterRetWs.experts.some((e) => e.id === 'local-bot'), 'retiring a workspace-scoped expert must remove it from active list');
+
+    // 3. Custom Team Preset stores pure seat IDs + honors --runtime/--model flags!
     const cf = JSON.parse(
       (
         await execCli(
-          ['create-formation', 'api-core', 'backend:backend-engineer', 'reviewer:security-reviewer', '--description=API + Sec', `--cwd=${ws}`, '--json'],
+          [
+            'create-formation',
+            'api-core',
+            'backend:backend-engineer',
+            'reviewer:security-reviewer',
+            '--runtime=reviewer=agy',
+            '--model=reviewer=gemini-4-neon',
+            '--description=API + Sec',
+            `--cwd=${ws}`,
+            '--json',
+          ],
           home,
         )
       ).stdout,
@@ -2106,6 +2142,32 @@ console.log(JSON.stringify({ ok: true, brokerOnline: true, peers: [], leftoverSu
     const presetRaw = JSON.parse(fs.readFileSync(cf.formation.filePath, 'utf8'));
     assert.equal(presetRaw.seats.length, 2);
     assert.equal(presetRaw.seats[0].body, undefined);
+    assert.equal(presetRaw.seats[1].runtime, 'agy');
+    assert.equal(presetRaw.seats[1].model, 'gemini-4-neon');
+
+    // Launch-wide --runtime pi --model claude-sonnet + per-seat --runtime reviewer=agy drops claude-sonnet on reviewer!
+    const crossModelDry = JSON.parse(
+      (
+        await execCli(
+          [
+            'prepare',
+            'cross-check',
+            'backend:backend-engineer',
+            'reviewer:security-reviewer',
+            '--runtime=pi',
+            '--runtime=reviewer=agy',
+            '--model=claude-sonnet',
+            '--dry-run',
+            `--cwd=${ws}`,
+            '--json',
+          ],
+          home,
+        )
+      ).stdout,
+    );
+    assert.equal(crossModelDry.spawnSpecs.find((s) => s.role === 'backend').model, 'claude-sonnet');
+    assert.equal(crossModelDry.spawnSpecs.find((s) => s.role === 'reviewer').model, undefined);
+    assert.equal(crossModelDry.modelCompatibilityNotes.length, 1);
 
     // 4. Retire bundled specialist -> fallback suppressed, excluded from list, blocks launching preset!
     const ret = JSON.parse((await execCli(['retire-expert', 'security-reviewer', '--reason=Paused', `--cwd=${ws}`, '--json'], home)).stdout);

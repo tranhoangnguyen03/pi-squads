@@ -44,7 +44,7 @@ Always pass `--cwd "<target-workspace>"` if your shell's working directory diffe
    pi-squads prepare <squad> <expert...> [--formation <name>] [--goal "<goal>"] [--done-when "<criteria>"] [--out-of-bounds "<exclusions>"] [--area <slug>] [--runtime <pi|agy | role=pi|agy>] --cwd "<workspace>" --json
    ```
    - **Explicit launch rule:** If the user gave an explicit, unambiguous launch order, show the short starting summary (including any relevant open loose ends or lessons from `memoryBrief`) and launch immediately—do **not** make them say "go" twice.
-   - **Pause and ask ONLY when something changes the call:** unclear goal/crew, window conflict, or a past loose end from `memoryBrief` that materially affects today's scope. Permission to assemble is not permission to invent a goal or start edits without one.
+   - **Pause and ask ONLY when something changes the call:** unclear goal/crew, non-empty `playbookConflicts` (a House `MUST` rule clash), window conflict, missing/retired specialist, or a past loose end from `memoryBrief` that materially affects today's scope. Permission to assemble is not permission to invent a goal or start edits without one.
 2. For each entry in `spawnSpecs`, spawn the window via `comms_windows` (**include `model` only when `spec.model` is present**):
    ```js
    comms_windows({ action: "spawn", runtime: spec.runtime, name: spec.peerName, cwd: spec.cwd /*, model: spec.model */ })

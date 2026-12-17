@@ -253,13 +253,18 @@ function resolveSeatRuntimeAndModel({
     explicitCliModel = true;
   } else if (launchModel) {
     model = launchModel;
-    explicitCliModel = true;
+    if (launchRuntime && perSeatRuntime && perSeatRuntime !== launchRuntime) {
+      modelDefinedForRuntime = launchRuntime;
+      explicitCliModel = false;
+    } else {
+      explicitCliModel = true;
+    }
   } else if (req.model) {
     model = req.model;
     modelDefinedForRuntime = req.runtime || expert.runtime;
   } else if (expert.overrideModel) {
     model = expert.overrideModel;
-    modelDefinedForRuntime = expert.overrideRuntime || expert.runtime;
+    modelDefinedForRuntime = expert.modelDefinedForRuntime || expert.overrideRuntime || expert.runtime;
   } else if (expert.model) {
     model = expert.model;
     modelDefinedForRuntime = expert.modelDefinedForRuntime || expert.runtime;
@@ -275,20 +280,34 @@ function resolveSeatRuntimeAndModel({
 }
 
 /**
- * Copy any linked on-demand deeper guides into `<squadDir>/guides/` at launch
- * so later edits to global guides never mutate a running squad (guides remain pointer-only, never preloaded inline).
+ * Copy any linked on-demand deeper guides into an immutable per-seat folder
+ * (`<squadDir>/guides/<role>/<uniqueFileName>`) so adding a later seat or editing
+ * a global guide never mutates a running seat's frozen guide snapshots.
  */
-function snapshotSeatGuides(expert, workspace, squadDir, { dryRun = false, env = process.env } = {}) {
+function snapshotSeatGuides(expert, role, workspace, squadDir, { dryRun = false, env = process.env } = {}) {
   const rawRefs = [...(expert.refs || []), ...(expert.sections?.guides || [])];
   const copiedGuides = [];
+  const unresolvedGuides = [];
   const seenSourcePaths = new Set();
-  const guidesDestDir = path.join(squadDir, 'guides');
+  const usedFileNames = new Set();
+  const guidesDestDir = path.join(squadDir, 'guides', role);
 
   for (const rawRef of rawRefs) {
     const resolved = resolveGuideFile(rawRef, workspace, env);
-    if (!resolved || seenSourcePaths.has(resolved.sourcePath)) continue;
+    if (!resolved) {
+      unresolvedGuides.push(String(rawRef));
+      continue;
+    }
+    if (seenSourcePaths.has(resolved.sourcePath)) continue;
     seenSourcePaths.add(resolved.sourcePath);
-    const destName = resolved.fileName;
+
+    let destName = resolved.fileName;
+    if (usedFileNames.has(destName)) {
+      const shortHash = crypto.createHash('sha256').update(resolved.sourcePath).digest('hex').slice(0, 6);
+      destName = `${shortHash}-${resolved.fileName}`;
+    }
+    usedFileNames.add(destName);
+
     const copiedPath = path.join(guidesDestDir, destName);
     if (!dryRun) {
       fs.mkdirSync(guidesDestDir, { recursive: true });
@@ -301,7 +320,7 @@ function snapshotSeatGuides(expert, workspace, squadDir, { dryRun = false, env =
       copiedPath,
     });
   }
-  return copiedGuides;
+  return { copiedGuides, unresolvedGuides };
 }
 
 export function prepareSquad({
@@ -532,11 +551,16 @@ export function prepareSquad({
       );
     }
 
-    // Resolve once, freeze once: copy on-demand guides and write immutable frozen brief separately from personal notebook
+    // Resolve once, freeze once: copy on-demand guides per seat and write immutable frozen brief separately from personal notebook
     const copiedGuidesByRole = {};
+    const unresolvedGuidesByRole = {};
     for (const seat of resolvedSeats) {
-      const copiedGuides = snapshotSeatGuides(seat._expertObj, workspace, squadDir, { dryRun: false, env });
+      const { copiedGuides, unresolvedGuides } = snapshotSeatGuides(seat._expertObj, seat.role, workspace, squadDir, {
+        dryRun: false,
+        env,
+      });
       if (copiedGuides.length) copiedGuidesByRole[seat.role] = copiedGuides;
+      if (unresolvedGuides.length) unresolvedGuidesByRole[seat.role] = unresolvedGuides;
       fs.writeFileSync(
         seat.frozenBriefPath,
         renderFrozenSeatBrief({
@@ -588,7 +612,16 @@ export function prepareSquad({
     }
     writeJsonAtomic(manifestPath, squad);
 
-    return { dryRun: false, squad, spawnSpecs, memoryBrief, playbookConflicts, modelCompatibilityNotes, copiedGuidesByRole };
+    return {
+      dryRun: false,
+      squad,
+      spawnSpecs,
+      memoryBrief,
+      playbookConflicts,
+      modelCompatibilityNotes,
+      copiedGuidesByRole,
+      unresolvedGuidesByRole,
+    };
   };
 
   return dryRun ? buildPlan() : withSquadLock(squadDir, buildPlan);
@@ -2137,7 +2170,10 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
       perSeatModel: model,
     });
     const housePlaybook = loadHousePlaybook(env);
-    const copiedGuides = snapshotSeatGuides(expert, squad.workspace, squadDir, { dryRun: false, env });
+    const { copiedGuides, unresolvedGuides } = snapshotSeatGuides(expert, resolvedRole, squad.workspace, squadDir, {
+      dryRun: false,
+      env,
+    });
     const peerName = `${squadName}.${resolvedRole}`;
     const notesPath = path.join(squadDir, 'members', `${resolvedRole}.md`);
     const frozenBriefPath = path.join(squadDir, 'members', `${resolvedRole}.brief.md`);
@@ -2243,7 +2279,14 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
       kickoffText,
     };
 
-    return { squad, seat, spawnSpec, copiedGuides, ...(compatibilityNote ? { modelCompatibilityNote: compatibilityNote } : {}) };
+    return {
+      squad,
+      seat,
+      spawnSpec,
+      copiedGuides,
+      ...(unresolvedGuides.length ? { unresolvedGuides } : {}),
+      ...(compatibilityNote ? { modelCompatibilityNote: compatibilityNote } : {}),
+    };
   });
 }
 

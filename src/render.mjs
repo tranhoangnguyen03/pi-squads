@@ -115,10 +115,18 @@ export function renderFrozenSeatBrief({
     ? `\n## Today's Mission Brief\n${missionLines.join('\n')}\n`
     : '';
 
+  const copiedOriginals = new Set(copiedGuides.map((g) => g.originalRef));
+  // Remove raw On-Demand Deeper Guides lines that were replaced by frozen per-seat snapshot pointers
+  const renderedContractBody = copiedGuides.length
+    ? String(expert.body || '')
+        .replace(/\n## On-Demand Deeper Guides\n[\s\S]*?(?=\n## |$)/, '')
+        .trim()
+    : expert.body;
+
   const guideLines = [
     ...copiedGuides.map((g) => `- **${g.label}:** \`${g.copiedPath}\` *(frozen snapshot — open only on demand)*`),
     ...(expert.refs || [])
-      .filter((r) => !copiedGuides.some((g) => g.originalRef === r))
+      .filter((r) => !copiedOriginals.has(r))
       .map((r) => `- \`${r}\` *(open on demand)*`),
   ];
   const guidesBlock = guideLines.length
@@ -144,7 +152,7 @@ export function renderFrozenSeatBrief({
 - **Shared Deliverables Folder:** \`${artifactsDir}\`
 ${mustBlock}${missionBlock}
 ## Specialist Operating Contract
-${expert.body}
+${renderedContractBody}
 ${guidesBlock}${defaultsBlock}
 ## Squad Working Rules
 1. **Re-read this frozen brief and \`CHARTER.md\`** after any compaction or wake before taking action.

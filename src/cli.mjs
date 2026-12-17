@@ -613,9 +613,7 @@ export async function runCli(argv, io = DEFAULT_IO) {
     if (cmd === 'experts') {
       if (flags.index) {
         const index = listExpertSelectionIndex(cwd);
-        const lines = index.map(
-          (e) => `- ${e.id} [${e.group}/${e.runtime}] (${e.source}): ${e.title} — ${e.pickMe || e.summary}`
-        );
+        const lines = index.map((e) => `- ${e.id} (${e.name}): ${e.pickMe}`);
         writeOut(io, jsonMode, { home: getSquadsHome(), workspace: cwd, experts: index }, lines.join('\n') || '(no experts)');
         return 0;
       }
@@ -646,10 +644,16 @@ export async function runCli(argv, io = DEFAULT_IO) {
       }
       const seats = seatArgs.map((raw) => {
         const colonIdx = raw.indexOf(':');
-        if (colonIdx !== -1) {
-          return { role: raw.slice(0, colonIdx).trim(), expert: raw.slice(colonIdx + 1).trim() };
-        }
-        return { role: raw.trim(), expert: raw.trim() };
+        const role = colonIdx !== -1 ? raw.slice(0, colonIdx).trim() : raw.trim();
+        const expert = colonIdx !== -1 ? raw.slice(colonIdx + 1).trim() : raw.trim();
+        const seatRuntime = flags.runtimeMap[role] ?? flags.runtimeMap[expert] ?? flags.runtimeMap['*'];
+        const seatModel = flags.modelMap[role] ?? flags.modelMap[expert] ?? flags.modelMap['*'];
+        return {
+          role,
+          expert,
+          ...(seatRuntime ? { runtime: seatRuntime } : {}),
+          ...(seatModel ? { model: seatModel } : {}),
+        };
       });
       const created = createFormation({
         cwd,

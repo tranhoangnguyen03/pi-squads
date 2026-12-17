@@ -256,6 +256,8 @@ export function validateProjectOverrideData(raw, filePath = '(inline)') {
         }
         if (!Array.isArray(spec.items)) {
           errors.push(`Project override (${filePath}) section "${key}" must include an "items" array.`);
+        } else if (spec.items.some((item) => typeof item !== 'string')) {
+          errors.push(`Project override (${filePath}) section "${key}" "items" must contain only strings.`);
         }
       }
     }
@@ -320,7 +322,7 @@ export function applyProjectOverride(base, override) {
     : undefined;
   const effectiveModel = overrideModel ?? base.model;
   const modelDefinedForRuntime = overrideModel
-    ? effectiveRuntime
+    ? (ov.modelDefinedForRuntime || effectiveRuntime)
     : base.modelDefinedForRuntime || (base.model ? base.runtime : undefined);
 
   const effectiveStatus = ov.status ? String(ov.status).trim().toLowerCase() : base.status;
@@ -420,35 +422,31 @@ export function listExperts(cwd = process.cwd(), { includeRetired = false, env =
 }
 
 /**
- * Progressive selection index: returns ONLY compact flat metadata (`id`, `title`,
- * `group`, `runtime`, `pickMe`, `summary`, `source`) so Main chooses accurately at scale.
+ * Progressive selection index: returns ONLY compact `{ id, name, pickMe }`
+ * for active specialists so Main chooses fast and accurately even at 30+ specialists.
  */
 export function listExpertSelectionIndex(cwd = process.cwd(), { env = process.env } = {}) {
   return listExperts(cwd, { includeRetired: false, env }).map((e) => ({
     id: e.id,
-    title: e.title,
-    group: e.group,
-    runtime: e.runtime,
-    ...(e.model ? { model: e.model } : {}),
+    name: e.title,
     pickMe: e.pickMe,
-    summary: e.summary,
-    source: e.effectiveSource || e.source,
-    overrideApplied: Boolean(e.overrideApplied),
   }));
 }
 
-export function resolveExpert(cwd, id, { allowRetired = false, env = process.env } = {}) {
+/**
+ * Resolve the raw UNMERGED base specialist (without applying Project Overrides).
+ * Used by global/workspace mutations (`retireExpert`, `restoreExpert`, global `addExpertTip`)
+ * so project-only overrides can NEVER leak into global specialist files.
+ */
+export function resolveBaseExpert(cwd, id, { includeWorkspace = true, env = process.env } = {}) {
   validateSlug(id, 'expert id');
-  let base = null;
-  for (const { source, dir } of getExpertSearchDirs(cwd, env)) {
+  const searchDirs = getExpertSearchDirs(cwd, env).filter((d) => includeWorkspace || d.source !== 'workspace');
+  for (const { source, dir } of searchDirs) {
     if (!fs.existsSync(dir)) continue;
     const directPath = path.join(dir, `${id}.md`);
     if (fs.existsSync(directPath)) {
       const loaded = loadExpertFile(directPath, source);
-      if (loaded.id === id) {
-        base = loaded;
-        break;
-      }
+      if (loaded.id === id) return loaded;
     }
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
@@ -456,16 +454,17 @@ export function resolveExpert(cwd, id, { allowRetired = false, env = process.env
       if (fullPath === directPath) continue;
       try {
         const loaded = loadExpertFile(fullPath, source);
-        if (loaded.id === id) {
-          base = loaded;
-          break;
-        }
+        if (loaded.id === id) return loaded;
       } catch {
         // Ignore unrelated invalid files while searching for another expert id
       }
     }
-    if (base) break;
   }
+  return null;
+}
+
+export function resolveExpert(cwd, id, { allowRetired = false, env = process.env } = {}) {
+  const base = resolveBaseExpert(cwd, id, { includeWorkspace: true, env });
 
   if (!base) {
     const available = listExperts(cwd, { env }).map((e) => e.id).join(', ');
@@ -585,33 +584,41 @@ function writeExpertMarkdownFile(filePath, expert) {
 }
 
 /**
- * Retire an expert globally (creating a global tombstone if retiring a bundled starter
- * so bundled fallback is cleanly suppressed!).
+ * Retire an expert at its winning base layer (workspace file if workspace-defined,
+ * otherwise global tombstone so bundled starter fallback is suppressed).
+ * Reads ONLY the unmerged base recipe so Project Overrides never leak into global storage!
  */
 export function retireExpert({ cwd = process.cwd(), id, reason = '', env = process.env }) {
   const cleanId = validateSlug(id, 'expert id');
-  const existing = resolveExpert(cwd, cleanId, { allowRetired: true, env });
-  const globalPath = path.join(getSquadsHome(env), 'experts', `${cleanId}.md`);
+  const base = resolveBaseExpert(cwd, cleanId, { includeWorkspace: true, env });
+  if (!base) {
+    throw new Error(`Unknown expert "${cleanId}".`);
+  }
+  const targetPath =
+    base.source === 'workspace' ? base.filePath : path.join(getSquadsHome(env), 'experts', `${cleanId}.md`);
+  const targetSource = base.source === 'workspace' ? 'workspace' : 'global';
   const nextBody = reason
-    ? `${existing.body}\n\n<!-- Retired: ${String(reason).trim()} -->`.trim()
-    : existing.body;
-  writeExpertMarkdownFile(globalPath, {
-    ...existing,
+    ? `${base.body}\n\n<!-- Retired: ${String(reason).trim()} -->`.trim()
+    : base.body;
+  writeExpertMarkdownFile(targetPath, {
+    ...base,
     status: 'retired',
     body: nextBody,
   });
-  return loadExpertFile(globalPath, 'global');
+  return loadExpertFile(targetPath, targetSource);
 }
 
 export function restoreExpert({ cwd = process.cwd(), id, env = process.env }) {
   const cleanId = validateSlug(id, 'expert id');
-  const existing = resolveExpert(cwd, cleanId, { allowRetired: true, env });
-  const globalPath = path.join(getSquadsHome(env), 'experts', `${cleanId}.md`);
-  if (!fs.existsSync(globalPath) && existing.source === 'bundled') {
-    return existing;
+  const base = resolveBaseExpert(cwd, cleanId, { includeWorkspace: true, env });
+  if (!base) {
+    throw new Error(`Unknown expert "${cleanId}".`);
   }
-  writeExpertMarkdownFile(globalPath, {
-    ...existing,
+  if (base.source === 'bundled') {
+    return resolveExpert(cwd, cleanId, { env });
+  }
+  writeExpertMarkdownFile(base.filePath, {
+    ...base,
     status: 'active',
   });
   return resolveExpert(cwd, cleanId, { env });
@@ -620,6 +627,8 @@ export function restoreExpert({ cwd = process.cwd(), id, env = process.env }) {
 /**
  * Create or update a structured partial Project Override under
  * `~/.pi-squads/projects/<projectKey>/overrides/<expertId>.json` (shared across linked Git worktrees).
+ * - `action: "add"` appends to any existing override items (preserving prior mode), never silently dropping them!
+ * - `action: "replace"` replaces the whole section (empty `items: []` clears inherited text completely).
  */
 export function upsertProjectOverride({
   cwd = process.cwd(),
@@ -633,8 +642,10 @@ export function upsertProjectOverride({
   env = process.env,
 }) {
   const cleanId = validateSlug(expertId, 'expert id');
-  // Ensure base specialist exists (even if retired when status is being toggled)
-  resolveExpert(cwd, cleanId, { allowRetired: true, env });
+  const base = resolveBaseExpert(cwd, cleanId, { includeWorkspace: true, env });
+  if (!base) {
+    throw new Error(`Unknown expert "${cleanId}".`);
+  }
 
   const project = resolveProjectIdentity(cwd, env);
   const dir = getProjectOverridesDir(cwd, env);
@@ -652,21 +663,51 @@ export function upsertProjectOverride({
     if (action !== 'add' && action !== 'replace') {
       throw new Error(`Invalid override action "${action}". Expected "add" or "replace".`);
     }
-    current.sections[section] = {
-      action,
-      items: items.map((x) => String(x).trim()).filter(Boolean),
-    };
+    const cleanNewItems = items.map((x) => String(x).trim()).filter(Boolean);
+    if (action === 'add' && current.sections[section] && Array.isArray(current.sections[section].items)) {
+      const mergedItems = [...current.sections[section].items, ...cleanNewItems];
+      if (section === 'fieldTips' && mergedItems.length > MAX_FIELD_TIPS) {
+        throw new Error(
+          `Project override fieldTips for "${cleanId}" would reach ${mergedItems.length}/${MAX_FIELD_TIPS} tips. Merge or replace older tips instead of exceeding the cap.`
+        );
+      }
+      current.sections[section] = {
+        action: current.sections[section].action === 'replace' ? 'replace' : 'add',
+        items: mergedItems,
+      };
+    } else {
+      if (section === 'fieldTips' && cleanNewItems.length > MAX_FIELD_TIPS) {
+        throw new Error(
+          `Project override fieldTips for "${cleanId}" has ${cleanNewItems.length}/${MAX_FIELD_TIPS} tips. Keep at most ${MAX_FIELD_TIPS} active tips per scope.`
+        );
+      }
+      current.sections[section] = {
+        action,
+        items: cleanNewItems,
+      };
+    }
   }
+  const previousRuntime = current.runtime || base.runtime;
   if (runtime !== undefined && runtime !== null && runtime !== '') {
     const cleanRt = String(runtime).trim().toLowerCase();
     if (cleanRt !== 'pi' && cleanRt !== 'agy') {
       throw new Error(`Invalid runtime "${runtime}". Expected "pi" or "agy".`);
     }
+    // If runtime switches without a replacement model, clear any stale model defined for the old runtime!
+    if (current.model && (model === undefined || model === null) && (current.modelDefinedForRuntime || previousRuntime) !== cleanRt) {
+      delete current.model;
+      delete current.modelDefinedForRuntime;
+    }
     current.runtime = cleanRt;
   }
   if (model !== undefined) {
-    if (model === '') delete current.model;
-    else current.model = String(model).trim();
+    if (model === '') {
+      delete current.model;
+      delete current.modelDefinedForRuntime;
+    } else {
+      current.model = String(model).trim();
+      current.modelDefinedForRuntime = current.runtime || base.runtime;
+    }
   }
   if (status !== undefined && status !== null && status !== '') {
     const cleanSt = String(status).trim().toLowerCase();
@@ -688,7 +729,7 @@ export function upsertProjectOverride({
 
 /**
  * Add an approved field tip to a specialist (defaults to Project Override; Global requires explicit scope='global').
- * Enforces the ~5 active tips cap per scope — never silently evicts an existing tip!
+ * Enforces the ~5 active tips cap PER SCOPE — never silently evicts an existing tip, and never leaks project overrides into global files!
  */
 export function addExpertTip({ cwd = process.cwd(), expertId, tip, scope = 'project', env = process.env }) {
   const cleanId = validateSlug(expertId, 'expert id');
@@ -698,42 +739,41 @@ export function addExpertTip({ cwd = process.cwd(), expertId, tip, scope = 'proj
     throw new Error(`Invalid tip scope "${scope}". Expected "project" or "global".`);
   }
 
-  const expert = resolveExpert(cwd, cleanId, { env });
+  // Ensure active specialist exists
+  resolveExpert(cwd, cleanId, { env });
+
   if (scope === 'project') {
     const dir = getProjectOverridesDir(cwd, env);
     const filePath = path.join(dir, `${cleanId}.json`);
     const current = fs.existsSync(filePath) ? JSON.parse(fs.readFileSync(filePath, 'utf8')) : { expert: cleanId, sections: {} };
     const existingOvTips = Array.isArray(current.sections?.fieldTips?.items) ? current.sections.fieldTips.items : [];
-    const effectiveCount =
-      current.sections?.fieldTips?.action === 'replace'
-        ? existingOvTips.length
-        : (expert.sections?.fieldTips?.length || 0);
-    if (effectiveCount >= MAX_FIELD_TIPS) {
+    if (existingOvTips.length >= MAX_FIELD_TIPS) {
       return {
         added: false,
         atCap: true,
         cap: MAX_FIELD_TIPS,
         scope: 'project',
-        existingTips: expert.sections?.fieldTips || [],
-        message: `Specialist "${cleanId}" already has ${effectiveCount}/${MAX_FIELD_TIPS} active field tips. Ask the Captain to merge two tips, fold one into core quality checks, or replace/retire an older tip (never silently evicting).`,
+        existingTips: existingOvTips,
+        message: `Project override for "${cleanId}" already has ${existingOvTips.length}/${MAX_FIELD_TIPS} active field tips. Ask the Captain to merge two tips, fold one into core quality checks, or replace/retire an older tip (never silently evicting).`,
       };
     }
-    const nextAction = current.sections?.fieldTips?.action === 'replace' ? 'replace' : 'add';
-    const nextItems = [...existingOvTips, cleanTip];
     const res = upsertProjectOverride({
       cwd,
       expertId: cleanId,
       section: 'fieldTips',
-      action: nextAction,
-      items: nextItems,
+      action: 'add',
+      items: [cleanTip],
       env,
     });
     return { added: true, atCap: false, cap: MAX_FIELD_TIPS, scope: 'project', ...res };
   }
 
-  // Global specialist tip
+  // Global specialist tip: ALWAYS read strictly from UNMERGED global or bundled starter (zero project override bleed!)
+  const baseGlobal = resolveBaseExpert(cwd, cleanId, { includeWorkspace: false, env });
+  if (!baseGlobal) {
+    throw new Error(`Global or bundled specialist "${cleanId}" was not found. Use --scope project for workspace-only specialists.`);
+  }
   const globalPath = path.join(getSquadsHome(env), 'experts', `${cleanId}.md`);
-  const baseGlobal = fs.existsSync(globalPath) ? loadExpertFile(globalPath, 'global') : expert;
   const currentTips = [...(baseGlobal.sections?.fieldTips || [])];
   if (currentTips.length >= MAX_FIELD_TIPS) {
     return {
@@ -802,6 +842,10 @@ export function auditExpertsAndOverrides(cwd = process.cwd(), env = process.env)
         const check = validateProjectOverrideData(parsed, fullPath);
         if (!check.valid) {
           issues.push(...check.errors);
+        } else if ((parsed.sections?.fieldTips?.items?.length || 0) > MAX_FIELD_TIPS) {
+          warnings.push(
+            `Project override (${fullPath}) has ${parsed.sections.fieldTips.items.length} field tips (cap: ${MAX_FIELD_TIPS}). Merge or replace older tips.`
+          );
         }
       } catch (err) {
         issues.push(`Malformed project override (${fullPath}): ${err instanceof Error ? err.message : String(err)}`);
