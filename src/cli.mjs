@@ -933,9 +933,9 @@ export async function runCli(argv, io = DEFAULT_IO) {
         jsonMode,
         result,
         result.alreadyRetired
-          ? `Seat "${result.seat.role}" is already ${result.seat.state}.${result.stopTarget ? ` (Stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}=closed".)` : ''}`
+          ? `Seat "${result.seat.role}" is already ${result.seat.state}.${result.stopTarget ? ` (Stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}@${result.stopTarget.peerId}=closed".)` : ''}`
           : result.pendingStop
-            ? `Retiring seat "${result.seat.role}" (${result.seat.peerName}) — stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}=closed"`
+            ? `Retiring seat "${result.seat.role}" (${result.seat.peerName}) — stop id=${result.stopTarget.peerId} then run "pi-squads receipts ${result.squad.name} --op retire ${result.seat.role}@${result.stopTarget.peerId}=closed"`
             : `Retired seat "${result.seat.role}" (${result.seat.peerName})`
       );
       return 0;

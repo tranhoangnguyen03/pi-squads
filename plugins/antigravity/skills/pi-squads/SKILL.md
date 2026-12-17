@@ -95,7 +95,7 @@ Always pass `--cwd "<target-workspace>"` if the shell working directory differs 
 ### 6. Optional Park, Regroup & Retire (receipt-verified)
 - **Park (optional):** `pi-squads park <squad> --note "<summary>" --cwd "<workspace>" --json` → stop each seat in `seatsToStop` by exact `peerId` → `pi-squads receipts <squad> --op park <role>=closed ... --cwd "<workspace>" --json`.
 - **Regroup (optional):** `pi-squads regroup <squad> [--focus "<today's focus>"] --cwd "<workspace>" --json` → wake each seat in `seatsToWake` by exact `peerId` → `pi-squads receipts <squad> --op regroup <role>=woken ... --cwd "<workspace>" --json` → send each woken seat its `reminderText`.
-- **Retire one seat:** `pi-squads retire <squad> --role <role> --cwd "<workspace>" --json` → stop `stopTarget.peerId` if returned → `pi-squads receipts <squad> --op retire <role>=closed --cwd "<workspace>" --json`.
+- **Retire one seat:** `pi-squads retire <squad> --role <role> --cwd "<workspace>" --json` → stop `stopTarget.peerId` if returned → `pi-squads receipts <squad> --op retire <role>@<peerId>=closed --cwd "<workspace>" --json` (UUID-pinned).
   - If `wake` fails (e.g. `TRANSCRIPT_NOT_FOUND`) and the user approves replacing the seat, spawn fresh (`fresh: true`), `bind`, and brief via `latestCheckpoint` or `kickoffText`.
   - If you are in a **new** Antigravity session and `wake` returns `NOT_IN_LINEAGE`, call `comms_windows({ "action": "takeover", "targets": ["<peerId1>", ...] })` first.
 

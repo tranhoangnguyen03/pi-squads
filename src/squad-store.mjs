@@ -687,7 +687,10 @@ export function reconcileSquadStatus({ squad, windowsInfo = null, callerId = nul
     if (live.status === 'disconnected' || (live.status === 'offline' && live.managed === true)) {
       return { ...seat, liveState: 'disconnected', livePeer: live, ownerMismatch: false, busy: false, activityKnown: false };
     }
-    return { ...seat, liveState: 'saved_offline', livePeer: live, ownerMismatch: false, busy: false, activityKnown: false };
+    if (live.status === 'offline') {
+      return { ...seat, liveState: 'saved_offline', livePeer: live, ownerMismatch: false, busy: false, activityKnown: false };
+    }
+    return { ...seat, liveState: 'unknown', livePeer: live, ownerMismatch: false, busy: false, activityKnown: false };
   });
 
   const activeBound = reconciledSeats.filter((s) => s.state !== 'retired' && s.state !== 'closed' && s.peerId);
@@ -875,6 +878,7 @@ export function parkSquad({
     const seatsToStop = [];
     const alreadyClosedSeats = [];
     const skippedSharedSeats = [];
+    const foreignSeats = [];
     let manifestDirty = false;
 
     for (const seat of squad.seats) {
@@ -887,6 +891,10 @@ export function parkSquad({
       }
 
       const live = liveByRole.get(seat.role);
+      if (live && (live.liveState === 'online_other' || live.liveState === 'online_orphan')) {
+        foreignSeats.push({ role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime, ownerName: live.ownerName || null });
+        continue;
+      }
       if (live && live.liveState === 'saved_offline') {
         if (seat.state !== 'parked' || seat.windowDisposition !== 'already_closed') {
           seat.state = 'parked';
@@ -948,6 +956,7 @@ export function parkSquad({
       seatsToStop,
       alreadyClosedSeats,
       skippedSharedSeats,
+      foreignSeats,
       alreadyParked,
     };
   });
@@ -972,6 +981,7 @@ export function regroupSquad({
 
     const seatsToWake = [];
     const alreadyOnlineSeats = [];
+    const foreignSeats = [];
     const pendingSeats = [];
     const latestCheckpointPath = squad.latestCheckpoint?.filePath || null;
     let manifestDirty = false;
@@ -1000,6 +1010,10 @@ export function regroupSquad({
       }
 
       const live = liveByRole.get(seat.role);
+      if (live && (live.liveState === 'online_other' || live.liveState === 'online_orphan')) {
+        foreignSeats.push({ role: seat.role, peerName: seat.peerName, peerId: seat.peerId, runtime: seat.runtime, ownerName: live.ownerName || null });
+        continue;
+      }
       const liveIsOnline = live && (live.liveState === 'online_mine' || live.liveState === 'online_open');
       const liveNeedsWake = live && (live.liveState === 'saved_offline' || live.liveState === 'missing' || live.liveState === 'disconnected');
       const savedNeedsWake =
@@ -1095,6 +1109,7 @@ export function regroupSquad({
       squad,
       seatsToWake,
       alreadyOnlineSeats,
+      foreignSeats,
       pendingSeats,
     };
   });
@@ -1116,17 +1131,23 @@ export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, 
     const updated = [];
 
     for (const r of receipts) {
-      const seat = squad.seats.find(
-        (s) => (r.role && s.role === r.role) || (r.peerId && s.peerId === String(r.peerId).toLowerCase())
-      );
+      const cleanPeerId = r.peerId ? String(r.peerId).trim().toLowerCase() : null;
+      const seat = r.role
+        ? squad.seats.find((s) => s.role === r.role)
+        : cleanPeerId
+          ? squad.seats.find((s) => s.peerId === cleanPeerId)
+          : null;
       if (!seat) continue;
-      if (r.peerId && seat.peerId && seat.peerId !== String(r.peerId).toLowerCase()) {
+      if (cleanPeerId && seat.peerId !== cleanPeerId) {
         throw new Error(
-          `Receipt peerId "${r.peerId}" does not match current binding "${seat.peerId}" for seat "${seat.role}".`
+          `Receipt peerId "${r.peerId}" does not match current binding "${seat.peerId || 'unbound'}" for seat "${seat.role}".`
         );
       }
       const outcome = String(r.outcome || '').trim().toLowerCase();
       if (operation === 'park') {
+        if (seat.state === 'retiring' || seat.state === 'retired' || seat.state === 'closed') {
+          throw new Error(`Cannot apply park receipt to seat "${seat.role}" because its state is "${seat.state}".`);
+        }
         if (outcome === 'closed' || outcome === 'already_closed') {
           seat.state = 'parked';
           seat.windowDisposition = outcome;
@@ -1138,6 +1159,9 @@ export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, 
           if (r.error) seat.lastReceiptError = String(r.error);
         }
       } else if (operation === 'regroup') {
+        if (seat.state === 'retiring' || seat.state === 'retired' || seat.state === 'closed') {
+          throw new Error(`Cannot apply regroup receipt to seat "${seat.role}" because its state is "${seat.state}".`);
+        }
         if (outcome === 'woken' || outcome === 'online') {
           seat.state = 'active';
           seat.windowDisposition = 'online';
@@ -1155,6 +1179,11 @@ export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, 
           }
           throw new Error(
             `Seat "${seat.role}" is currently "${seat.state}", not retiring. Run "retire ${squadName} --role ${seat.role}" first (prevents stale retire receipts from closing a live replacement).`
+          );
+        }
+        if (seat.peerId && !cleanPeerId) {
+          throw new Error(
+            `Retire receipt for bound seat "${seat.role}" must pin its exact peer UUID ("${seat.role}@${seat.peerId}=closed") so stale receipts can never retire a replacement.`
           );
         }
         if (outcome === 'closed' || outcome === 'already_closed') {
@@ -1177,6 +1206,7 @@ export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, 
       if (
         operation === 'park' &&
         seat.state !== 'retired' &&
+        seat.state !== 'retiring' &&
         seat.state !== 'closed' &&
         (seat.windowDisposition === 'pending_stop' || seat.windowDisposition === 'stop_failed' || seat.windowDisposition === 'unknown')
       ) {
@@ -1184,6 +1214,7 @@ export function recordSeatReceipts({ cwd = process.cwd(), squadName, operation, 
       } else if (
         operation === 'regroup' &&
         seat.state !== 'retired' &&
+        seat.state !== 'retiring' &&
         seat.state !== 'closed' &&
         (seat.windowDisposition === 'pending_wake' || seat.windowDisposition === 'wake_failed' || seat.windowDisposition === 'unknown')
       ) {
@@ -1632,21 +1663,27 @@ export function beginFinish({
           dirty = true;
           continue;
         }
-        if (
+        if (live && (live.liveState === 'online_other' || live.liveState === 'online_orphan')) {
+          const nextNote = `Open under ${live.ownerName || 'no active boss'} — Take over first or confirm "${d.role}=accepted_open"`;
+          if (d.disposition !== 'needs_takeover' || d.note !== nextNote) {
+            d.disposition = 'needs_takeover';
+            d.note = nextNote;
+            dirty = true;
+          }
+        } else if (live && live.liveState === 'missing') {
+          const nextNote = 'Not found in live broker list (unverified) — confirm already_closed or accepted_open';
+          if (d.disposition !== 'missing_unverified' || d.note !== nextNote) {
+            d.disposition = 'missing_unverified';
+            d.note = nextNote;
+            dirty = true;
+          }
+        } else if (
           (d.disposition === 'needs_takeover' || d.disposition === 'missing_unverified') &&
           live &&
           (live.liveState === 'online_mine' || live.liveState === 'online_open' || live.liveState === 'disconnected')
         ) {
           d.disposition = 'pending_stop';
           delete d.note;
-          dirty = true;
-        } else if (
-          d.disposition === 'missing_unverified' &&
-          live &&
-          (live.liveState === 'online_other' || live.liveState === 'online_orphan')
-        ) {
-          d.disposition = 'needs_takeover';
-          d.note = `Open under ${live.ownerName || 'no active boss'} — Take over first or confirm "${d.role}=accepted_open"`;
           dirty = true;
         }
 
