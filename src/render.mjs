@@ -97,6 +97,7 @@ export function renderFrozenSeatBrief({
   outOfBounds = '',
   housePlaybook = null,
   copiedGuides = [],
+  unresolvedGuides = [],
   frozenAt = new Date().toISOString(),
 }) {
   const mustRules = Array.isArray(housePlaybook?.mustRules) ? housePlaybook.mustRules : [];
@@ -116,18 +117,18 @@ export function renderFrozenSeatBrief({
     : '';
 
   const copiedOriginals = new Set(copiedGuides.map((g) => g.originalRef));
-  // Remove raw On-Demand Deeper Guides lines that were replaced by frozen per-seat snapshot pointers
-  const renderedContractBody = copiedGuides.length
-    ? String(expert.body || '')
-        .replace(/\n## On-Demand Deeper Guides\n[\s\S]*?(?=\n## |$)/, '')
-        .trim()
-    : expert.body;
+  // Remove raw On-Demand Deeper Guides section when replaced by unified guide block (copied snapshots + unresolved refs)
+  const renderedContractBody =
+    copiedGuides.length || unresolvedGuides.length
+      ? String(expert.body || '')
+          .replace(/(?:^|\n)## On-Demand Deeper Guides\n[\s\S]*?(?=\n## |$)/, '')
+          .trim()
+      : expert.body;
 
+  const extraUnresolved = [...new Set([...unresolvedGuides, ...(expert.refs || []).filter((r) => !copiedOriginals.has(r))])];
   const guideLines = [
     ...copiedGuides.map((g) => `- **${g.label}:** \`${g.copiedPath}\` *(frozen snapshot — open only on demand)*`),
-    ...(expert.refs || [])
-      .filter((r) => !copiedOriginals.has(r))
-      .map((r) => `- \`${r}\` *(open on demand)*`),
+    ...extraUnresolved.map((r) => `- ${r} *(open on demand)*`),
   ];
   const guidesBlock = guideLines.length
     ? `\n## On-Demand Deeper Guides (Open Only When Needed)\n${guideLines.join('\n')}\n`

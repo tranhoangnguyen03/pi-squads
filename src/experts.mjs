@@ -572,6 +572,7 @@ function writeExpertMarkdownFile(filePath, expert) {
     `runtime: ${expert.runtime}`,
     ...(expert.summary ? [`summary: ${JSON.stringify(expert.summary)}`] : []),
     ...(expert.pickMe ? [`pickMe: ${JSON.stringify(expert.pickMe)}`] : []),
+    ...(expert.retiredReason ? [`retiredReason: ${JSON.stringify(expert.retiredReason)}`] : []),
     `model: ${JSON.stringify(expert.model || '')}`,
     ...(expert.refs?.length ? ['refs:', ...expert.refs.map((r) => `  - ${JSON.stringify(r)}`)] : ['refs: []']),
     '---',
@@ -597,13 +598,10 @@ export function retireExpert({ cwd = process.cwd(), id, reason = '', env = proce
   const targetPath =
     base.source === 'workspace' ? base.filePath : path.join(getSquadsHome(env), 'experts', `${cleanId}.md`);
   const targetSource = base.source === 'workspace' ? 'workspace' : 'global';
-  const nextBody = reason
-    ? `${base.body}\n\n<!-- Retired: ${String(reason).trim()} -->`.trim()
-    : base.body;
   writeExpertMarkdownFile(targetPath, {
     ...base,
     status: 'retired',
-    body: nextBody,
+    ...(reason ? { retiredReason: String(reason).trim() } : {}),
   });
   return loadExpertFile(targetPath, targetSource);
 }
@@ -617,10 +615,9 @@ export function restoreExpert({ cwd = process.cwd(), id, env = process.env }) {
   if (base.source === 'bundled') {
     return resolveExpert(cwd, cleanId, { env });
   }
-  writeExpertMarkdownFile(base.filePath, {
-    ...base,
-    status: 'active',
-  });
+  const restored = { ...base, status: 'active' };
+  delete restored.retiredReason;
+  writeExpertMarkdownFile(base.filePath, restored);
   return resolveExpert(cwd, cleanId, { env });
 }
 
@@ -663,7 +660,10 @@ export function upsertProjectOverride({
     if (action !== 'add' && action !== 'replace') {
       throw new Error(`Invalid override action "${action}". Expected "add" or "replace".`);
     }
-    const cleanNewItems = items.map((x) => String(x).trim()).filter(Boolean);
+    if (!Array.isArray(items) || items.some((x) => typeof x !== 'string')) {
+      throw new Error(`Override items for section "${section}" must be an array of strings.`);
+    }
+    const cleanNewItems = items.map((x) => x.trim()).filter(Boolean);
     if (action === 'add' && current.sections[section] && Array.isArray(current.sections[section].items)) {
       const mergedItems = [...current.sections[section].items, ...cleanNewItems];
       if (section === 'fieldTips' && mergedItems.length > MAX_FIELD_TIPS) {

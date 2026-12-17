@@ -646,8 +646,14 @@ export async function runCli(argv, io = DEFAULT_IO) {
         const colonIdx = raw.indexOf(':');
         const role = colonIdx !== -1 ? raw.slice(0, colonIdx).trim() : raw.trim();
         const expert = colonIdx !== -1 ? raw.slice(colonIdx + 1).trim() : raw.trim();
-        const seatRuntime = flags.runtimeMap[role] ?? flags.runtimeMap[expert] ?? flags.runtimeMap['*'];
-        const seatModel = flags.modelMap[role] ?? flags.modelMap[expert] ?? flags.modelMap['*'];
+        const perSeatRuntime = flags.runtimeMap[role] ?? flags.runtimeMap[expert];
+        const globalRuntime = flags.runtimeMap['*'];
+        const seatRuntime = perSeatRuntime ?? globalRuntime;
+        const perSeatModel = flags.modelMap[role] ?? flags.modelMap[expert];
+        const globalModel = flags.modelMap['*'];
+        // Never persist a launch-wide model onto a seat whose per-seat runtime switched apps!
+        const seatModel =
+          perSeatModel ?? (globalModel && (!globalRuntime || !perSeatRuntime || perSeatRuntime === globalRuntime) ? globalModel : undefined);
         return {
           role,
           expert,

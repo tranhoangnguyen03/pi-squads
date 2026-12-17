@@ -288,7 +288,7 @@ function snapshotSeatGuides(expert, role, workspace, squadDir, { dryRun = false,
   const rawRefs = [...(expert.refs || []), ...(expert.sections?.guides || [])];
   const copiedGuides = [];
   const unresolvedGuides = [];
-  const seenSourcePaths = new Set();
+  const copiedPathBySource = new Map();
   const usedFileNames = new Set();
   const guidesDestDir = path.join(squadDir, 'guides', role);
 
@@ -298,20 +298,21 @@ function snapshotSeatGuides(expert, role, workspace, squadDir, { dryRun = false,
       unresolvedGuides.push(String(rawRef));
       continue;
     }
-    if (seenSourcePaths.has(resolved.sourcePath)) continue;
-    seenSourcePaths.add(resolved.sourcePath);
+    let copiedPath = copiedPathBySource.get(resolved.sourcePath);
+    if (!copiedPath) {
+      let destName = resolved.fileName;
+      if (usedFileNames.has(destName.toLowerCase())) {
+        const shortHash = crypto.createHash('sha256').update(resolved.sourcePath).digest('hex').slice(0, 6);
+        destName = `${shortHash}-${resolved.fileName}`;
+      }
+      usedFileNames.add(destName.toLowerCase());
 
-    let destName = resolved.fileName;
-    if (usedFileNames.has(destName)) {
-      const shortHash = crypto.createHash('sha256').update(resolved.sourcePath).digest('hex').slice(0, 6);
-      destName = `${shortHash}-${resolved.fileName}`;
-    }
-    usedFileNames.add(destName);
-
-    const copiedPath = path.join(guidesDestDir, destName);
-    if (!dryRun) {
-      fs.mkdirSync(guidesDestDir, { recursive: true });
-      fs.copyFileSync(resolved.sourcePath, copiedPath);
+      copiedPath = path.join(guidesDestDir, destName);
+      if (!dryRun) {
+        fs.mkdirSync(guidesDestDir, { recursive: true });
+        fs.copyFileSync(resolved.sourcePath, copiedPath);
+      }
+      copiedPathBySource.set(resolved.sourcePath, copiedPath);
     }
     copiedGuides.push({
       label: resolved.label,
@@ -577,6 +578,7 @@ export function prepareSquad({
           outOfBounds,
           housePlaybook,
           copiedGuides,
+          unresolvedGuides,
           frozenAt: createdAt,
         }),
         'utf8'
@@ -2212,6 +2214,7 @@ export function addSeat({ cwd = process.cwd(), squadName, expertId, role, runtim
         outOfBounds: squad.outOfBounds || '',
         housePlaybook,
         copiedGuides,
+        unresolvedGuides,
         frozenAt: now,
       }),
       'utf8'
